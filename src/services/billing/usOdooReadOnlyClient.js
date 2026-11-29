@@ -99,6 +99,7 @@ function createReadOnlyClient(models,context,{
   let authenticated = null;
 
   async function rpc(service, method, args) {
+    const requestId = ++counter;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -107,7 +108,7 @@ function createReadOnlyClient(models,context,{
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           jsonrpc: "2.0", method: "call",
-          params: { service, method, args }, id: ++counter,
+          params: { service, method, args }, id: requestId,
         }),
         signal: controller.signal,
         redirect: "error",
@@ -118,6 +119,16 @@ function createReadOnlyClient(models,context,{
         throw new Error("ODOO_HTTP_FAILED");
       }
       const envelope = await response.json();
+      // Billing evidence must be correlated with its exact JSON-RPC request.
+      // The legacy manual source lane keeps its existing response contract.
+      if (expectedBillingUid !== null &&
+          (!envelope || typeof envelope !== "object" || Array.isArray(envelope) ||
+           !Object.hasOwn(envelope, "jsonrpc") || envelope.jsonrpc !== "2.0" ||
+           !Object.hasOwn(envelope, "id") || envelope.id !== requestId ||
+           Object.hasOwn(envelope, "error"))) {
+        report("RPC_ERROR");
+        throw new Error("ODOO_REMOTE_FAILED");
+      }
       if (envelope?.error || !Object.hasOwn(envelope ?? {}, "result")) {
         report("RPC_ERROR");
         throw new Error("ODOO_REMOTE_FAILED");
