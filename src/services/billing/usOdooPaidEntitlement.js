@@ -98,8 +98,8 @@ export function isUsOdooServicePeriodPolicy(p) {
   return validPolicy(p) && p.allowDeferredRevenuePeriod === true &&
     p.periodSource === "odoo_invoice_line_service_dates_v2";
 }
-async function one(client, model, entityId, fields) {
-  const rows = await client.searchRead(model, [["id", "=", entityId]], fields, 2);
+async function one(client, model, entityId, fields, scope) {
+  const rows = await client.searchRead(model, [["id", "=", entityId],...scope], fields, 2);
   return rows.length === 1 && id(rows[0].id) === entityId ? rows[0] : null;
 }
 function signedAndCurrentPeriod(line, order, clock, policy) {
@@ -157,7 +157,7 @@ export async function verifyUsOdooPaidEntitlement({
       "is_subscription", "state", "subscription_state", "plan_id",
       "order_line", "invoice_ids", "payment_exception", "pending_transaction",
       "subscription_id", "start_date", "end_date", "next_invoice_date",
-    ]);
+    ], [["company_id","=",COMPANY_ID],["website_id","=",WEBSITE_ID],["partner_id","=",partnerId]]);
     if (!order || id(order.company_id) !== COMPANY_ID ||
         id(order.website_id) !== WEBSITE_ID || id(order.partner_id) !== partnerId) {
       return WAIT("ODOO_SUBSCRIPTION_SCOPE_MISMATCH");
@@ -170,7 +170,7 @@ export async function verifyUsOdooPaidEntitlement({
     }
 
     const plan = await one(client, "sale.subscription.plan", policy.planId,
-      ["id", "company_id", "billing_period_unit", "billing_period_value"]);
+      ["id", "company_id", "billing_period_unit", "billing_period_value"], [["company_id","=",COMPANY_ID]]);
     if (!plan || id(plan.company_id) !== COMPANY_ID ||
         plan.billing_period_unit !== policy.billingPeriodUnit ||
         plan.billing_period_value !== policy.billingPeriodValue) {
@@ -182,7 +182,7 @@ export async function verifyUsOdooPaidEntitlement({
       return WAIT("ODOO_ORDER_LINES_MISSING");
     }
     const orderLines = await read("sale.order.line", [
-      ["id", "in", orderLineIds],
+      ["id", "in", orderLineIds],["company_id","=",COMPANY_ID],["order_id","=",orderId],["currency_id","=",policy.currencyId],
     ], ["id", "company_id", "order_id", "product_id",
         "recurring_invoice", "price_unit", "price_subtotal", "discount",
         "product_uom_qty", "product_uom_id", "currency_id"], MAX_LINKS);
@@ -222,7 +222,7 @@ export async function verifyUsOdooPaidEntitlement({
 
     const variantIds = [...new Set(recurring.map(line => id(line.product_id)))];
     const variants = await read("product.product", [
-      ["id", "in", variantIds],
+      ["id", "in", variantIds],["company_id","=",COMPANY_ID],["product_tmpl_id","=",policy.productTemplateId],
     ], ["id", "company_id", "product_tmpl_id", "recurring_invoice"], MAX_LINKS);
     if(!exactRows(variants,variantIds))return WAIT("ODOO_PRODUCT_READBACK_INCOMPLETE");
     const validVariants = new Set(variants.filter(v =>
@@ -239,7 +239,7 @@ export async function verifyUsOdooPaidEntitlement({
       return WAIT("ODOO_INVOICES_MISSING");
     }
     const invoices = await read("account.move", [
-      ["id", "in", invoiceIds],
+      ["id", "in", invoiceIds],["company_id","=",COMPANY_ID],["partner_id","=",partnerId],["currency_id","=",policy.currencyId],
     ], ["id", "company_id", "partner_id", "currency_id", "move_type",
         "state", "payment_state", "amount_total", "amount_residual",
         "invoice_date", "invoice_line_ids", "payment_ids", "reversal_move_ids"], MAX_LINKS);
@@ -282,8 +282,8 @@ export async function verifyUsOdooPaidEntitlement({
         ["state","=","posted"],["company_id","=",COMPANY_ID],
       ],["id","company_id","reversed_entry_id","state"],MAX_LINKS]);
     const withLines=candidates.filter(x=>x.lineIds?.length&&x.lineIds.length<=MAX_LINKS);
-    const lineQueries=withLines.map(({lineIds})=>["account.move.line",[
-        ["id","in",lineIds],
+    const lineQueries=withLines.map(({lineIds,invoiceId})=>["account.move.line",[
+        ["id","in",lineIds],["company_id","=",COMPANY_ID],["move_id","=",invoiceId],
       ],["id","move_id","company_id","product_id","subscription_id","sale_line_ids",
         "deferred_start_date","deferred_end_date","price_subtotal","price_unit",
         "discount","quantity","product_uom_id","currency_id"],MAX_LINKS]);
@@ -311,8 +311,8 @@ export async function verifyUsOdooPaidEntitlement({
       payable.push({invoiceId,linked,paymentIds});
     }
     const paymentQueries=payable.map(({invoiceId,paymentIds})=>policy.paymentChannel==="manual"?
-      ["account.payment",[["id","in",paymentIds]],["id","state","company_id","partner_id","currency_id","payment_type","invoice_ids","amount"],MAX_LINKS]:
-      ["payment.transaction",[["invoice_ids","in",[invoiceId]]],["id","state","company_id","partner_id","currency_id","invoice_ids","amount","operation","source_transaction_id","child_transaction_ids"],MAX_LINKS]);
+      ["account.payment",[["id","in",paymentIds],["company_id","=",COMPANY_ID],["partner_id","=",partnerId],["currency_id","=",policy.currencyId],["invoice_ids","in",[invoiceId]]],["id","state","company_id","partner_id","currency_id","payment_type","invoice_ids","amount"],MAX_LINKS]:
+      ["payment.transaction",[["invoice_ids","in",[invoiceId]],["company_id","=",COMPANY_ID]],["id","state","company_id","partner_id","currency_id","invoice_ids","amount","operation","source_transaction_id","child_transaction_ids"],MAX_LINKS]);
     const paymentResults=await readMany(paymentQueries);
     if (!Array.isArray(paymentResults) || paymentResults.length !== payable.length ||
         paymentResults.some(rows => !Array.isArray(rows))) return WAIT("ODOO_PAYMENT_READBACK_INCOMPLETE");

@@ -87,6 +87,7 @@ export async function prepareUsPaidActivationEvidence(request, {
       database: env.TOTEM_US_ODOO_DB,
       username: env.TOTEM_US_ODOO_USER,
       apiKey: env.TOTEM_US_ODOO_API_KEY,
+      sourcePartnerId: Number(request.source_partner_id),
     });
 
     // Source ownership is held in the verified existing Core request.
@@ -120,6 +121,7 @@ export async function prepareUsPaidActivationEvidence(request, {
     // Never trust an event.body renewable parent pointer.
     const lineage = await client.searchRead("sale.order", [
       ["id", "=", Number(partnersOrders[0].id)],
+      ["company_id","=",4],["website_id","=",5],["partner_id","=",Number(request.source_partner_id)],
     ], ["id", "company_id", "website_id", "partner_id", "subscription_id"], 2);
     if (lineage.length !== 1 ||
         Number(lineage[0].id) !== Number(partnersOrders[0].id) ||

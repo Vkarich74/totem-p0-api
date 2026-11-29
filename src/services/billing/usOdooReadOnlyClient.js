@@ -24,20 +24,22 @@ const ID_SET=Symbol("unique-id-set");
 const SINGLE_ID_SET=Symbol("single-id-set");
 const eq=(field,value)=>[field,"=",value];
 const byId=[[ "id","=",POSITIVE_ID ]];
+const company=eq("company_id",4),payer=eq("partner_id",POSITIVE_ID),currency=eq("currency_id",1);
+const orderScope=[...byId,company,eq("website_id",5),payer];
 const byIds=[[ "id","in",ID_SET ]];
 const shape=(id,model,domain,fields,limit)=>({id,model,domain,fields:fields.split(" "),limit});
 const BILLING_READ_SHAPES=[
  shape("R01","sale.order",[eq("company_id",4),eq("website_id",5),eq("partner_id",POSITIVE_ID),eq("is_subscription",true),eq("subscription_state","3_progress"),eq("plan_id",6)],"id",100),
- shape("R02","sale.order",byId,"id company_id website_id partner_id subscription_id",2),
- shape("R03","sale.order",byId,"id company_id website_id partner_id currency_id is_subscription state subscription_state plan_id order_line invoice_ids payment_exception pending_transaction subscription_id start_date end_date next_invoice_date",2),
- shape("R04","sale.subscription.plan",[eq("id",6)],"id company_id billing_period_unit billing_period_value",2),
- shape("R05","sale.order.line",byIds,"id company_id order_id product_id recurring_invoice price_unit price_subtotal discount product_uom_qty product_uom_id currency_id",100),
- shape("R06","product.product",byIds,"id company_id product_tmpl_id recurring_invoice",100),
- shape("R07","account.move",byIds,"id company_id partner_id currency_id move_type state payment_state amount_total amount_residual invoice_date invoice_line_ids payment_ids reversal_move_ids",100),
+ shape("R02","sale.order",orderScope,"id company_id website_id partner_id subscription_id",2),
+ shape("R03","sale.order",orderScope,"id company_id website_id partner_id currency_id is_subscription state subscription_state plan_id order_line invoice_ids payment_exception pending_transaction subscription_id start_date end_date next_invoice_date",2),
+ shape("R04","sale.subscription.plan",[eq("id",6),company],"id company_id billing_period_unit billing_period_value",2),
+ shape("R05","sale.order.line",[...byIds,company,eq("order_id",POSITIVE_ID),currency],"id company_id order_id product_id recurring_invoice price_unit price_subtotal discount product_uom_qty product_uom_id currency_id",100),
+ shape("R06","product.product",[...byIds,company,eq("product_tmpl_id",29)],"id company_id product_tmpl_id recurring_invoice",100),
+ shape("R07","account.move",[...byIds,company,payer,currency],"id company_id partner_id currency_id move_type state payment_state amount_total amount_residual invoice_date invoice_line_ids payment_ids reversal_move_ids",100),
  shape("R08","account.move",[eq("reversed_entry_id",POSITIVE_ID),eq("move_type","out_refund"),eq("state","posted"),eq("company_id",4)],"id company_id reversed_entry_id state",100),
- shape("R09","account.move.line",byIds,"id move_id company_id product_id subscription_id sale_line_ids deferred_start_date deferred_end_date price_subtotal price_unit discount quantity product_uom_id currency_id",100),
- shape("R10","account.payment",byIds,"id state company_id partner_id currency_id payment_type invoice_ids amount",100),
- shape("R11","payment.transaction",[["invoice_ids","in",SINGLE_ID_SET]],"id state company_id partner_id currency_id invoice_ids amount operation source_transaction_id child_transaction_ids",100),
+ shape("R09","account.move.line",[...byIds,company,eq("move_id",POSITIVE_ID)],"id move_id company_id product_id subscription_id sale_line_ids deferred_start_date deferred_end_date price_subtotal price_unit discount quantity product_uom_id currency_id",100),
+ shape("R10","account.payment",[...byIds,company,payer,currency,["invoice_ids","in",SINGLE_ID_SET]],"id state company_id partner_id currency_id payment_type invoice_ids amount",100),
+ shape("R11","payment.transaction",[["invoice_ids","in",SINGLE_ID_SET],company],"id state company_id partner_id currency_id invoice_ids amount operation source_transaction_id child_transaction_ids",100),
 ];
 // R12-R14 negative writer reads were removed in 7.03. Do not retain them.
 const positiveId=x=>Number.isSafeInteger(x)&&x>0;
@@ -200,16 +202,92 @@ function createReadOnlyClient(models,context,{
 
 // Existing billing client remains CRM-free. The approved-source reader has
 // only fixed scoped read methods; no generic CRM query or write API is exposed.
+// S03: one trusted source partner per readback; only earlier exact scoped
+// responses may introduce IDs. No reusable generic RPC or new authority.
+function scopedBillingReadClient(c, partner){
+ const deny=()=>{throw Error("US_ODOO_BILLING_LINK_SCOPE_DENIED");};
+ const need=ok=>{if(!ok)deny();};
+ const scalar=v=>positiveId(v)?v:0;
+ const rel=v=>scalar(Array.isArray(v)?v[0]:v);
+ const ids=v=>{
+  need(Array.isArray(v)&&v.length<=100&&Array.from(v).every(positiveId)&&new Set(v).size===v.length);
+  return [...v];
+ };
+ const same=(a,b)=>Array.isArray(a)&&Array.isArray(b)&&a.length===b.length&&a.every(x=>b.includes(x));
+ const exact=(rows,want)=>Array.isArray(rows)&&same(rows.map(r=>scalar(r?.id)),want)&&new Set(rows.map(r=>r.id)).size===rows.length;
+ const scoped=r=>rel(r?.company_id)===4;
+ const payer=r=>scoped(r)&&rel(r?.partner_id)===partner;
+ const orderScope=r=>payer(r)&&rel(r?.website_id)===5;
+ need(positiveId(partner));
+ let started=false, busy=false, failed=false, orderId=0, order=null, plan=false, products=null, variants=false, invoices=null;
+ const refunds=new Map(),lines=new Set();
+ return Object.freeze({authenticate:c.authenticate,
+  async searchRead(model,domain,fields,limit=100){
+   const q=validateUsOdooBillingReadShape(model,domain,fields,limit);
+   need(!busy&&!failed);
+   busy=true;
+   try{
+    const v=i=>q.domain[i][2], sid=q.shapeId;
+    let invoiceId,inv;
+    switch(sid){
+     case "R01":need(!started&&v(2)===partner);started=true;break;
+     case "R02":need(order&&v(0)===orderId&&v(3)===partner);break;
+     case "R03":need(!order&&orderId&&v(0)===orderId&&v(3)===partner);break;
+     case "R04":need(order&&!plan);break;
+     case "R05":need(order&&plan&&!products&&same(v(0),order.lineIds)&&v(2)===orderId);break;
+     case "R06":need(products&&!variants&&same(v(0),products));break;
+     case "R07":need(variants&&!invoices&&same(v(0),order.invoiceIds)&&v(2)===partner);break;
+     case "R08":invoiceId=v(0);need(invoices?.has(invoiceId)&&!refunds.has(invoiceId));break;
+     case "R09":invoiceId=v(2);inv=invoices?.get(invoiceId);need(inv&&refunds.has(invoiceId)&&!lines.has(invoiceId)&&same(v(0),inv.lineIds));break;
+     case "R10":invoiceId=v(4)[0];inv=invoices?.get(invoiceId);need(inv&&refunds.get(invoiceId)===true&&lines.has(invoiceId)&&same(v(0),inv.paymentIds)&&v(2)===partner);break;
+     case "R11":invoiceId=v(0)[0];need(invoices?.has(invoiceId)&&refunds.get(invoiceId)===true&&lines.has(invoiceId));break;
+     default:deny();
+    }
+    const rows=await c.searchRead(q.model,q.domain,q.fields,q.limit);
+    need(Array.isArray(rows));
+    switch(sid){
+     case "R01":
+      need(rows.every(r=>scalar(r?.id))&&new Set(rows.map(r=>r.id)).size===rows.length);
+      if(rows.length===1)orderId=rows[0].id;
+      break;
+     case "R02":need(exact(rows,[orderId])&&orderScope(rows[0]));break;
+     case "R03":{
+      need(exact(rows,[orderId])&&orderScope(rows[0]));
+      const r=rows[0];
+      need(rel(r.plan_id)===6&&rel(r.currency_id)===1&&r.is_subscription===true&&r.state==="sale"&&r.subscription_state==="3_progress"&&r.payment_exception===false&&r.pending_transaction===false);
+      order={lineIds:ids(r.order_line),invoiceIds:ids(r.invoice_ids)};break;
+     }
+     case "R04":need(exact(rows,[6])&&scoped(rows[0]));plan=true;break;
+     case "R05":
+      need(exact(rows,v(0))&&rows.every(r=>scoped(r)&&rel(r.order_id)===orderId&&rel(r.currency_id)===1&&rel(r.product_id)));
+      products=[...new Set(rows.map(r=>rel(r.product_id)))];break;
+     case "R06":
+      need(exact(rows,v(0))&&rows.every(r=>scoped(r)&&rel(r.product_tmpl_id)===29&&r.recurring_invoice===true));
+      variants=true;break;
+     case "R07":
+      need(exact(rows,v(0))&&rows.every(r=>payer(r)&&rel(r.currency_id)===1));
+      invoices=new Map(rows.map(r=>[r.id,{lineIds:ids(r.invoice_line_ids),paymentIds:ids(r.payment_ids)}]));break;
+     case "R08":
+      need(rows.every(r=>scalar(r?.id)&&scoped(r)&&rel(r.reversed_entry_id)===invoiceId&&r.state==="posted"));
+      // A linked refund blocks the entire evidence readback, never hides it.
+      refunds.set(invoiceId,rows.length===0);
+      break;
+     case "R09":need(exact(rows,v(0))&&rows.every(r=>scoped(r)&&rel(r.move_id)===invoiceId));lines.add(invoiceId);break;
+     case "R10":need(exact(rows,v(0))&&rows.every(r=>payer(r)&&rel(r.currency_id)===1&&ids(r.invoice_ids).includes(invoiceId)));break;
+     // R11 must observe conflicting same-company transactions on this exact invoice; never filter away an inconsistent payer or currency.
+     case "R11":need(rows.every(r=>scalar(r?.id)&&payer(r)&&rel(r.currency_id)===1&&ids(r.invoice_ids).includes(invoiceId)));break;
+    }
+    return rows;
+   }catch(e){failed=true;throw e;}finally{busy=false;}
+  }
+ });
+}
+
 export function createUsOdooReadOnlyClient(options={}){
   if(!Number.isSafeInteger(APPROVED_BILLING_READER_UID)||APPROVED_BILLING_READER_UID<=2)
     throw new Error("US_ODOO_BILLING_READER_APPROVAL_HOLD");
   const c=createReadOnlyClient(MODELS,{allowed_company_ids:[4],company_id:4},options,APPROVED_BILLING_READER_UID);
-  return Object.freeze({authenticate:c.authenticate,
-    async searchRead(model,domain,fields,limit=100){
-      const q=validateUsOdooBillingReadShape(model,domain,fields,limit);
-      return c.searchRead(q.model,q.domain,q.fields,q.limit);
-    }
-  });
+  return scopedBillingReadClient(c,options.sourcePartnerId);
 }
 const SOURCE_MODELS=new Set(["res.partner","crm.lead","res.country.state"]);
 export const LEAD_FIELDS=Object.freeze(["id","active","type","company_id","team_id","stage_id","partner_id",
