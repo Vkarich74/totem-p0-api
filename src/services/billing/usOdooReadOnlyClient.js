@@ -208,7 +208,15 @@ function scopedBillingReadClient(c, partner){
  const deny=()=>{throw Error("US_ODOO_BILLING_LINK_SCOPE_DENIED");};
  const need=ok=>{if(!ok)deny();};
  const scalar=v=>positiveId(v)?v:0;
- const rel=v=>scalar(Array.isArray(v)?v[0]:v);
+ const rel=v=>{
+  // Only a scalar positive ID or a complete Odoo many2one pair is evidence.
+  if(!Array.isArray(v))return scalar(v);
+  if(v.length!==2)return 0;
+  const key=Object.getOwnPropertyDescriptor(v,"0"),label=Object.getOwnPropertyDescriptor(v,"1");
+  if(!key||!label||!Object.hasOwn(key,"value")||!Object.hasOwn(label,"value")||
+     typeof label.value!=="string")return 0;
+  return scalar(key.value);
+ };
  const ids=v=>{
   need(Array.isArray(v)&&v.length<=100&&Array.from(v).every(positiveId)&&new Set(v).size===v.length);
   return [...v];

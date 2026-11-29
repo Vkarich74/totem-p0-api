@@ -6,8 +6,17 @@ const WEBSITE_ID = 5;
 const MAX_LINKS = 100;
 
 function id(value) {
-  const raw = Array.isArray(value) ? value[0] : value;
-  return Number.isSafeInteger(raw) && raw > 0 ? raw : 0;
+  // A many2one readback is exactly [positive integer, display name].
+  // Never coerce or extract an ID from an incomplete or ambiguous pair.
+  if (Array.isArray(value)) {
+    if (value.length !== 2) return 0;
+    const key = Object.getOwnPropertyDescriptor(value, "0");
+    const label = Object.getOwnPropertyDescriptor(value, "1");
+    if (!key || !label || !Object.hasOwn(key, "value") ||
+        !Object.hasOwn(label, "value") || typeof label.value !== "string") return 0;
+    value = key.value;
+  }
+  return Number.isSafeInteger(value) && value > 0 ? value : 0;
 }
 function manyIds(value) {
   if (value === false || value == null) return [];
