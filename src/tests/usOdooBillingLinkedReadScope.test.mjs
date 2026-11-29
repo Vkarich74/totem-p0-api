@@ -53,9 +53,12 @@ test("full manual chain R01-R10 and R02 uses exact admitted domains",async()=>{
  assert.equal((await verify(c)).status,"PAID_VERIFIED");await call(c,1);
  assert.deepEqual(f.calls.map(x=>JSON.stringify(x)),[0,2,3,4,5,6,7,8,9,1].map(i=>JSON.stringify(shapes[i])));
 });
-test("online chain includes R11 with scope and invoice provenance",async()=>{
+test("online verifier holds; dormant R11 scope and invoice provenance remain enforced",async()=>{
  const f=fixture(),c=await scoped(f);await call(c,0);
- assert.equal((await verify(c,{...policy,paymentChannel:"online"})).status,"PAID_VERIFIED");
+ const result=await verify(c,{...policy,paymentChannel:"online"});
+ assert.equal(result.status,"WAIT");assert.equal(result.reason,"ODOO_ONLINE_SETTLEMENT_AUTHORITY_HOLD");assert.equal(f.calls.length,1);
+ // Exercise only the existing isolated scoped transport contract, not payment authority.
+ for(const i of [2,3,4,5,6,7,8,10])await call(c,i);
  assert.deepEqual(f.calls.map(x=>JSON.stringify(x)),[0,2,3,4,5,6,7,8,10].map(i=>JSON.stringify(shapes[i])));
 });
 test("unbound direct order and foreign payer denied before transport",async()=>{
@@ -109,8 +112,8 @@ test("public reader HOLD and gate trusted partner binding retained",async()=>{
 test("R11 cannot hide a conflicting same-company payer or currency on the exact invoice",async()=>{
  for(const field of ["partner_id","currency_id"]){
   const f=fixture((i,rows)=>i===10?[...rows,{...rows[0],id:1102,[field]:999}]:rows),c=await scoped(f);
-  await call(c,0);
-  assert.equal((await verify(c,{...policy,paymentChannel:"online"})).status,"WAIT");
+  for(const i of [0,2,3,4,5,6,7,8])await call(c,i);
+  await assert.rejects(call(c,10),/US_ODOO_BILLING_LINK_SCOPE_DENIED/);
   const q=f.calls.find(x=>x[0]==="payment.transaction");
   assert.equal(JSON.stringify(q[1]),JSON.stringify(shapes[10][1]));
  }

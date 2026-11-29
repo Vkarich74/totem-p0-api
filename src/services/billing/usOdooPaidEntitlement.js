@@ -70,14 +70,12 @@ function exactInvoiceCash(rows, invoice, partnerId, currencyId, channel) {
       id(p.partner_id) !== partnerId || id(p.currency_id) !== currencyId ||
       !exactSingleId(p.invoice_ids, invoiceId) ||
       !positiveMoney(p.amount) || cents(p.amount) !== cents(invoice.amount_total)) return false;
-  if (channel === "manual") {
-    return exactSingleId(invoice.payment_ids, id(p.id)) &&
-      ["paid","reconciled"].includes(p.state) && p.payment_type === "inbound";
-  }
-  return p.state === "done" &&
-    ["online_redirect","online_direct","online_token","offline"].includes(p.operation) &&
-    p.source_transaction_id === false && Array.isArray(p.child_transaction_ids) &&
-    p.child_transaction_ids.length === 0;
+  // S06 / V02.5: transaction state and amount do not prove processor
+  // capture, approved merchant/mode, or posted receivable clearing.
+  // No admitted native settlement issuer exists. Manual evidence is unchanged.
+  if (channel !== "manual") return false;
+  return exactSingleId(invoice.payment_ids, id(p.id)) &&
+    ["paid","reconciled"].includes(p.state) && p.payment_type === "inbound";
 }
 function WAIT(reason) {
   return Object.freeze({ status: "WAIT", canActivate: false, reason });
@@ -150,6 +148,10 @@ export async function verifyUsOdooPaidEntitlement({
   if (!isUsOdooServicePeriodPolicy(policy)) {
     return WAIT("ODOO_PERIOD_MAPPING_UNAPPROVED");
   }
+
+  // P07 approves the direction, not operational release. Fail before reads
+  // until V02.5 native settlement authority is independently admitted.
+  if (policy.paymentChannel === "online") return WAIT("ODOO_ONLINE_SETTLEMENT_AUTHORITY_HOLD");
 
   const read = client.searchRead.bind(client);
   try {

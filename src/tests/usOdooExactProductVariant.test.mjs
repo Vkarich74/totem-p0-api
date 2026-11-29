@@ -52,12 +52,12 @@ test("foreign and missing company, wrong template, wrong returned ID and nonrecu
  }
 });
 test("invoice line must use exact variant",async()=>{const x=await run(base,{invoiceLine:{product_id:802}});waiting(x);});
-test("explicit approved non-TEST variant can pass manual and online synthetic evidence",async()=>{
- for(const paymentChannel of ["manual","online"]){
-  const x=await run({...base,paymentChannel});assert.equal(x.result.status,"PAID_VERIFIED");
-  assert.equal(x.result.canActivate,true);
-  assert.deepEqual(x.calls.find(c=>c.model==="product.product").domain,[["id","in",[801]],["company_id","=",4],["product_tmpl_id","=",29]]);
- }
+test("explicit approved non-TEST variant can pass manual synthetic evidence",async()=>{
+ const x=await run(base);assert.equal(x.result.status,"PAID_VERIFIED");
+ assert.equal(x.result.canActivate,true);
+ assert.deepEqual(x.calls.find(c=>c.model==="product.product").domain,[["id","in",[801]],["company_id","=",4],["product_tmpl_id","=",29]]);
+ const online=await run({...base,paymentChannel:"online"});waiting(online);
+ assert.equal(online.result.reason,"ODOO_ONLINE_SETTLEMENT_AUTHORITY_HOLD");assert.equal(online.calls.length,0);
 });
 test("unapproved policy still denies even with explicit variant",async()=>{const x=await run({...base,approved:false});waiting(x);assert.equal(x.calls.length,0);});
 test("TEST ID is not implicitly selected",async()=>{const p={...base};delete p.productVariantId;const x=await run(p,{line:{product_id:29},product:{id:29},invoiceLine:{product_id:29}});waiting(x);assert.equal(x.calls.length,0);});
