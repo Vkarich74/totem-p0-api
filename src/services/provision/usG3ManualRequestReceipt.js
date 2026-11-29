@@ -19,7 +19,8 @@ export const isManualG3Request=r=>proof(r)?.authority_mode===MODE||
 // Explicit source scope also blocks an incomplete or mislabeled imported USA row.
 export const isScopedUsOdooRequest=r=>Boolean(r?.source_namespace==="odoo_online"&&
  (Number(r.source_company_id)===4||Number(r.source_website_id)===5||
-  String(r?.precheck_result_json?.normalized?.market_code??r?.precheck_result_json?.market_code??"").trim().toUpperCase()==="US"));
+  String(r?.precheck_result_json?.normalized?.market_code??"").trim().toUpperCase()==="US"||
+  String(r?.precheck_result_json?.market_code??"").trim().toUpperCase()==="US"));
 export function assertUsOdooDispatchHold(r,env=process.env){
  if(isScopedUsOdooRequest(r)&&!usOdooIntakeEnabled(env))
   throw Object.assign(Error("US_ODOO_DISPATCH_RELEASE_HOLD"),{code:"US_ODOO_DISPATCH_RELEASE_HOLD",status:409});

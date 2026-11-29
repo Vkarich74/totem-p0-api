@@ -12,7 +12,7 @@ const mode=r=>r?.precheck_result_json?.odoo_source_proof?.entry_mode;
 // Any explicit USA origin remains protected even if its market metadata was damaged.
 // Other source namespaces and ordinary KG records are outside this scope.
 const scope=`source_namespace='odoo_online' AND (source_company_id=4 OR source_website_id=5 OR
- upper(trim(COALESCE(precheck_result_json->'normalized'->>'market_code',precheck_result_json->>'market_code','')))='US')`;
+ (upper(trim(COALESCE(precheck_result_json->'normalized'->>'market_code','')))='US' OR upper(trim(COALESCE(precheck_result_json->>'market_code','')))='US'))`;
 export async function findScopedCanonicalSources(db,{role,slug,email=null,phone=null,requestId=null,entityId=null}){
  if(!["salon","master"].includes(role))throw err("US_ODOO_CANONICAL_ROLE_INVALID");
  const q=await db.query(`SELECT * FROM public.owner_opening_requests WHERE ${scope} AND owner_type=$1

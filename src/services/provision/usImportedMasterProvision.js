@@ -93,7 +93,7 @@ export async function assertUsImportedMasterProvision(db,r,receipt,{env=process.
 export async function assertCanonicalImportedMasterBind(db,{salon,master,receipt,bindMode,createContract,env=process.env}){
  // Existing manual US path unchanged if there is no Odoo master source.
  const found=await db.query(`SELECT * FROM public.owner_opening_requests WHERE owner_type='master'
- AND source_namespace='odoo_online' AND (source_company_id=4 OR source_website_id=5 OR upper(trim(COALESCE(precheck_result_json->'normalized'->>'market_code',precheck_result_json->>'market_code','')))='US') AND (lower(slug_final)=lower($1) OR created_owner_id=$2)
+ AND source_namespace='odoo_online' AND (source_company_id=4 OR source_website_id=5 OR (upper(trim(COALESCE(precheck_result_json->'normalized'->>'market_code','')))='US' OR upper(trim(COALESCE(precheck_result_json->>'market_code','')))='US')) AND (lower(slug_final)=lower($1) OR created_owner_id=$2)
  ORDER BY id FOR UPDATE`,[master.slug,master.id]);
  if(!found.rows.length){if(receipt)throw fail("US_MASTER_SOURCE_MISSING");return;}
  for(const r of found.rows)assertUsOdooDispatchHold(r,env);
