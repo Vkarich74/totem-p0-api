@@ -87,8 +87,7 @@ function validPolicy(p) {
     p.companyId === COMPANY_ID && p.websiteId === WEBSITE_ID &&
     p.planId === 6 && p.productTemplateId === 29 && p.currencyId === 1 &&
     Object.hasOwn(p,"productVariantId") && Number.isSafeInteger(p.productVariantId) && p.productVariantId > 0 &&
-    ["week", "month", "year"].includes(p.billingPeriodUnit) &&
-    Number.isSafeInteger(p.billingPeriodValue) && p.billingPeriodValue > 0 &&
+    p.billingPeriodUnit === "month" && p.billingPeriodValue === 1 &&
     ["manual", "online"].includes(p.paymentChannel);
 }
 // Shared validation for activation, reconciliation and runtime gates. The
@@ -108,12 +107,23 @@ function signedAndCurrentPeriod(line, order, clock, policy) {
   if (!start || !lastDay || !orderStart) return null;
   const end = new Date(lastDay.getTime() + 86400000);
   if (!Number.isFinite(end.getTime()) || start < orderStart || start >= end) return null;
-  // Sanity bound derived from the approved Odoo plan. It does not calculate
-  // a renewal date or require a particular day of the calendar month.
-  const daysPerUnit = {week:7, month:31, year:366}[policy.billingPeriodUnit];
-  const maxDays = daysPerUnit * policy.billingPeriodValue;
-  if (!Number.isSafeInteger(maxDays) ||
-      (end.getTime() - start.getTime()) / 86400000 > maxDays) return null;
+  // A10: compare the existing evidence with one exact monthly interval,
+  // using the original subscription start date under the admitted mapping.
+  // This does not generate entitlement dates or approve the native mapping.
+  if (!isUsOdooServicePeriodPolicy(policy) ||
+      [start,lastDay,orderStart,end].some(d=>d.getUTCFullYear()<1||d.getUTCFullYear()>9999)) return null;
+  const anchorDay = orderStart.getUTCDate();
+  const boundary = (year, month) => {
+    // setUTCFullYear avoids Date.UTC's special handling of years 0-99.
+    const last = new Date(0);
+    last.setUTCFullYear(year, month + 1, 0);
+    const date = new Date(0);
+    date.setUTCFullYear(year, month, Math.min(anchorDay,last.getUTCDate()));
+    return date;
+  };
+  const year = start.getUTCFullYear(), month = start.getUTCMonth();
+  if (start.getTime() !== boundary(year,month).getTime() ||
+      end.getTime() !== boundary(year,month+1).getTime()) return null;
   return { start, end, current: start <= clock && clock < end };
 }
 
