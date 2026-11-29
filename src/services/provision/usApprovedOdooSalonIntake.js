@@ -6,7 +6,7 @@ import {validG3ApproverId} from "./usOdooG3SealProof.js";
 
 const problem=(code,status=409)=>Object.assign(Error(code),{code,status});
 const id=v=>Number.isSafeInteger(v)&&v>0?v:0;
-const relation=v=>Array.isArray(v)&&v.length===2?id(v[0]):0;
+const relation=v=>Array.isArray(v)&&v.length===2&&typeof v[1]==="string"?id(v[0]):0;
 const str=v=>typeof v==="string"?v.trim():"";
 const email=v=>str(v).toLowerCase();
 const normSlug=v=>str(v).toLowerCase();
