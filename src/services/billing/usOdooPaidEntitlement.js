@@ -264,6 +264,9 @@ export async function verifyUsOdooPaidEntitlement({
           invoice.payment_state !== "paid" ||
           !positiveMoney(invoice.amount_total) || cents(invoice.amount_residual) !== 0) continue;
       settled = true;
+      // Missing or null/false relation evidence is not an empty reversal set.
+      // Require the requested x2many list before the separate refund lookup.
+      if(!Array.isArray(invoice.reversal_move_ids))return WAIT("ODOO_REVERSAL_LINKS_INVALID");
       const reversals=manyIds(invoice.reversal_move_ids);
       if(!reversals)return WAIT("ODOO_REVERSAL_LINKS_INVALID");
       if(reversals.length)return WAIT("ODOO_INVOICE_REVERSED");
