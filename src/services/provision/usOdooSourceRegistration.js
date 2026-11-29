@@ -79,13 +79,13 @@ export async function registerVerifiedUsOdooSources({
     // Also retain the original role lock for compatibility with an old caller.
     for(const p of proofs)await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",[key+":"+p.owner_type]);
     if(exactRoles){
-      const prior=await db.query(`SELECT owner_type,source_partner_id FROM public.owner_opening_requests
-        WHERE source_namespace=$1 AND source_company_id=$2 AND source_website_id=$3 AND source_request_id=$4 FOR UPDATE`,tuple);
+      const prior=await db.query(`SELECT owner_type,source_partner_id,source_request_id FROM public.owner_opening_requests
+        WHERE source_namespace=$1 AND source_company_id=$2 AND source_website_id=$3 AND (source_request_id=$4 OR source_partner_id=$5) FOR UPDATE`,[...tuple,first.source_partner_id]);
       // G3 exact replay is all-or-nothing. A nonempty incomplete prior
       // role set is evidence of historical drift, never permission to create
       // a missing role. Keep the original single-role wrapper unchanged.
       const priorRoles=new Set(prior.rows.map(r=>r.owner_type));
-      if(prior.rows.some(r=>!roles.has(r.owner_type)||Number(r.source_partner_id)!==first.source_partner_id)||
+      if(prior.rows.some(r=>!roles.has(r.owner_type)||Number(r.source_partner_id)!==first.source_partner_id||r.source_request_id!==first.source_request_id)||
         prior.rows.length>0&&(prior.rows.length!==roles.size||priorRoles.size!==roles.size))
         throw Error("US_ODOO_SOURCE_ROLE_SET_CHANGED");
     }
