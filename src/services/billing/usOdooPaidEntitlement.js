@@ -11,8 +11,13 @@ function id(value) {
 }
 function manyIds(value) {
   if (value === false || value == null) return [];
-  if (!Array.isArray(value) || value.some(v => !id(v))) return null;
-  const ids=value.map(id);
+  // x2many readback must contain scalar positive IDs, not many2one pairs.
+  if (!Array.isArray(value)) return null;
+  const ids=[];
+  for(const v of value){
+    if(!Number.isSafeInteger(v)||v<=0)return null;
+    ids.push(v);
+  }
   return new Set(ids).size===ids.length?ids:null;
 }
 function exactRows(rows,ids){
