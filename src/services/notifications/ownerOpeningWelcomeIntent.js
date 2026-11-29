@@ -112,7 +112,9 @@ function sameBinding(req,value){
 }
 function exactIntent(req,msg){
  const key=welcomeIntentKey(req.id),d=msg?.data;
- return !!msg&&toId(msg.id)>0&&toId(req.message_id)===toId(msg.id)&&
+ // Existing records must obey the same salon-only N10 role boundary as new claims.
+ return usWelcomeRoleStatus(req)==="SALON_PAID_PROOF_REQUIRED"&&
+ !!msg&&toId(msg.id)>0&&toId(req.message_id)===toId(msg.id)&&
  msg.idempotency_key===key&&d?.logical_intent_key===key&&d.rfc_message_id===welcomeRfcMessageId(req.id)&&
  d.entity_type==="owner_opening_request"&&toId(d.entity_id)===toId(req.id)&&
  d.owner_type===req.owner_type&&d.slug===req.slug_final&&email(d.to)!==""&&email(d.to)===email(req.email)&&
