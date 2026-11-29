@@ -9,6 +9,20 @@ const router = express.Router();
 const messages = new Map();
 let nextMessageId = 1;
 
+// Reserved future US Helpdesk intent rows never enter generic admin messages.
+// Fixed SQL expression; no user-supplied query fragments.
+const LEGACY_MESSAGE_SCOPE = `NOT (
+  strpos(COALESCE(idempotency_key, ''), 'totem_us_helpdesk:') = 1
+  OR strpos(COALESCE(data->>'logical_intent_key', ''), 'totem_us_helpdesk:') = 1
+  OR COALESCE(data->>'entity_type', '') = 'totem_us_helpdesk_notice'
+  OR COALESCE(data->>'message_lane', '') = 'totem_us_helpdesk'
+)`;
+async function legacyMessageExists(db, id) {
+  const result = await db.query(`SELECT id FROM public.messages WHERE id = $1 AND ${LEGACY_MESSAGE_SCOPE}`, [id]);
+  return result.rows.length === 1;
+}
+
+
 const MESSAGE_CHANNELS = new Set(["whatsapp", "email", "sms", "internal"]);
 const MESSAGE_DIRECTIONS = new Set(["outbound", "inbound"]);
 const MESSAGE_RECIPIENT_TYPES = new Set(["salon", "master", "client", "lead"]);
@@ -107,7 +121,7 @@ async function resolveCanonicalRecipientId(db, recipientType, recipientId) {
 async function resolvePersistedMessageDbId(db, messageItem, fallbackDbId) {
   const numericFallback = Number(fallbackDbId);
   if (Number.isFinite(numericFallback) && numericFallback > 0) {
-    return numericFallback;
+    return (await legacyMessageExists(db, numericFallback)) ? numericFallback : null;
   }
 
   const runtimeId = normalizeText(messageItem?.id);
@@ -117,6 +131,7 @@ async function resolvePersistedMessageDbId(db, messageItem, fallbackDbId) {
       SELECT id
       FROM public.messages
       WHERE data->>'id' = $1
+      AND ${LEGACY_MESSAGE_SCOPE}
       ORDER BY id DESC
       LIMIT 1
       `,
@@ -141,6 +156,7 @@ async function resolvePersistedMessageDbId(db, messageItem, fallbackDbId) {
       WHERE data->>'recipient_type' = $1
         AND data->>'recipient_id' = $2
         AND COALESCE(data->>'body_preview', '') = $3
+        AND ${LEGACY_MESSAGE_SCOPE}
       ORDER BY id DESC
       LIMIT 1
       `,
@@ -178,6 +194,7 @@ async function persistNotificationBridgeResult(db, messageDbId, result) {
         ),
         updated_at = NOW()
       WHERE id = $1
+      AND ${LEGACY_MESSAGE_SCOPE}
       `,
       [messageDbId, JSON.stringify(result || { attempted: false, reason: "NO_RESULT" })],
     );
@@ -187,6 +204,7 @@ async function persistNotificationBridgeResult(db, messageDbId, result) {
       SELECT data->'notification_bridge' AS notification_bridge
       FROM public.messages
       WHERE id = $1
+      AND ${LEGACY_MESSAGE_SCOPE}
       LIMIT 1
       `,
       [messageDbId],
@@ -225,6 +243,9 @@ async function runDeferredNotificationBridge(poolLike, messageDbId, bridgePayloa
   }
 
   try {
+    if (!messageDbId || !(await legacyMessageExists(poolLike, messageDbId))) {
+      return { attempted: false, ok: false, reason: "MESSAGE_NOT_FOUND", persisted: false };
+    }
     const notification = await createNotification(poolLike, bridgePayload);
     const result = {
       attempted: true,
@@ -284,6 +305,7 @@ async function getNextMessageRuntimeId() {
       SELECT data->>'id' AS runtime_id
       FROM public.messages
       WHERE data->>'id' LIKE 'msg_%'
+      AND ${LEGACY_MESSAGE_SCOPE}
     `);
     const max = result.rows.reduce((currentMax, row) => {
       const runtimeId = String(row.runtime_id || "");
@@ -305,16 +327,13 @@ async function getNextMessageRuntimeId() {
 }
 
 async function getMessageDbIdByRuntimeId(runtimeMessageId) {
-  const cached = messages.get(runtimeMessageId);
-  if (cached?.db_id !== null && cached?.db_id !== undefined) {
-    return cached.db_id;
-  }
-
+  // Cached IDs cannot authorize audit reads. Revalidate against storage.
   const result = await pool.query(
     `
     SELECT id
     FROM public.messages
     WHERE data->>'id' = $1
+      AND ${LEGACY_MESSAGE_SCOPE}
     LIMIT 1
     `,
     [String(runtimeMessageId || "")],
@@ -344,10 +363,11 @@ async function resolveOptionalCaseDbId(runtimeCaseId) {
 }
 
 async function logMessageAudit(db, messageDbId, action, payload = {}) {
-  await db.query(
+  const result = await db.query(
     `
     INSERT INTO public.audit_logs (entity_type, entity_id, action, data)
-    VALUES ($1, $2, $3, $4::jsonb)
+    SELECT $1, $2, $3, $4::jsonb
+    WHERE EXISTS (SELECT 1 FROM public.messages WHERE id = $2 AND ${LEGACY_MESSAGE_SCOPE})
     `,
     [
       "message",
@@ -361,13 +381,15 @@ async function logMessageAudit(db, messageDbId, action, payload = {}) {
       }),
     ],
   );
+  if (!result.rowCount) throw new Error("MESSAGE_AUDIT_SCOPE_DENIED");
 }
 
 async function persistTraceLink(db, messageDbId, payload) {
-  return db.query(
+  const result = await db.query(
     `
     INSERT INTO public.traces (message_id, attempt, status, data)
-    VALUES ($1, $2, $3, $4::jsonb)
+    SELECT $1, $2, $3, $4::jsonb
+    WHERE EXISTS (SELECT 1 FROM public.messages WHERE id = $1 AND ${LEGACY_MESSAGE_SCOPE})
     `,
     [
       messageDbId,
@@ -376,6 +398,8 @@ async function persistTraceLink(db, messageDbId, payload) {
       JSON.stringify(payload),
     ],
   );
+  if (!result.rowCount) throw new Error("MESSAGE_TRACE_SCOPE_DENIED");
+  return result;
 }
 
 async function persistMessage(item, operation = "upsert", db = pool) {
@@ -389,6 +413,10 @@ async function persistMessage(item, operation = "upsert", db = pool) {
   const idempotencyKey = item?.idempotency_key ?? null;
 
   if (operation === "create") {
+    if ([idempotencyKey, data.logical_intent_key].some(v => typeof v === "string" && v.startsWith("totem_us_helpdesk:")) ||
+        data.entity_type === "totem_us_helpdesk_notice" || data.message_lane === "totem_us_helpdesk") {
+      throw new Error("MESSAGE_RESERVED_LANE");
+    }
     const result = await db.query(
       `
       INSERT INTO public.messages (lead_id, moderation_case_id, status, idempotency_key, data)
@@ -418,6 +446,7 @@ async function persistMessage(item, operation = "upsert", db = pool) {
         data = $4::jsonb,
         updated_at = NOW()
     WHERE id = $5
+    AND ${LEGACY_MESSAGE_SCOPE}
     `,
     [leadDbId, caseDbId, String(item?.status || ""), JSON.stringify(data), dbId],
   );
@@ -435,6 +464,7 @@ async function loadMessageByRuntimeId(runtimeMessageId) {
     SELECT id, data
     FROM public.messages
     WHERE data->>'id' = $1
+      AND ${LEGACY_MESSAGE_SCOPE}
     LIMIT 1
     `,
     [String(runtimeMessageId || "")],
@@ -464,6 +494,7 @@ router.get("/", async (req, res) => {
     const result = await pool.query(`
       SELECT id, data
       FROM public.messages
+      WHERE ${LEGACY_MESSAGE_SCOPE}
       ORDER BY created_at DESC, id DESC
     `);
 
@@ -891,6 +922,7 @@ router.get("/:id/audit", async (req, res) => {
       FROM public.audit_logs
       WHERE entity_type = 'message'
       AND entity_id = $1
+      AND EXISTS (SELECT 1 FROM public.messages WHERE id = $1 AND ${LEGACY_MESSAGE_SCOPE})
       ORDER BY created_at DESC, id DESC
       LIMIT 50
       `,
