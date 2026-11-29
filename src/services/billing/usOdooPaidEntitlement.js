@@ -88,6 +88,7 @@ function validPolicy(p) {
     typeof p.version === "string" && /^[a-zA-Z0-9_.-]{1,40}$/.test(p.version) &&
     p.companyId === COMPANY_ID && p.websiteId === WEBSITE_ID &&
     p.planId === 6 && p.productTemplateId === 29 && p.currencyId === 1 &&
+    Object.hasOwn(p,"productVariantId") && Number.isSafeInteger(p.productVariantId) && p.productVariantId > 0 &&
     ["week", "month", "year"].includes(p.billingPeriodUnit) &&
     Number.isSafeInteger(p.billingPeriodValue) && p.billingPeriodValue > 0 &&
     ["manual", "online"].includes(p.paymentChannel);
@@ -220,14 +221,16 @@ export async function verifyUsOdooPaidEntitlement({
       return WAIT("ODOO_ORDER_COMPOSITION_UNSUPPORTED");
     }
 
-    const variantIds = [...new Set(recurring.map(line => id(line.product_id)))];
+    // S05: the approved exact variant is required; template equality is not authority.
+    if (id(soleLine.product_id) !== policy.productVariantId) return WAIT("ODOO_SUBSCRIPTION_PRODUCT_UNVERIFIED");
+    const variantIds = [policy.productVariantId];
     const variants = await read("product.product", [
       ["id", "in", variantIds],["company_id","=",COMPANY_ID],["product_tmpl_id","=",policy.productTemplateId],
     ], ["id", "company_id", "product_tmpl_id", "recurring_invoice"], MAX_LINKS);
     if(!exactRows(variants,variantIds))return WAIT("ODOO_PRODUCT_READBACK_INCOMPLETE");
     const validVariants = new Set(variants.filter(v =>
-      variantIds.includes(id(v.id)) &&
-      (v.company_id === false || id(v.company_id) === COMPANY_ID) &&
+      id(v.id) === policy.productVariantId &&
+      id(v.company_id) === COMPANY_ID &&
       id(v.product_tmpl_id) === policy.productTemplateId &&
       v.recurring_invoice === true).map(v => id(v.id)));
     const validOrderLines = new Map(recurring.filter(line =>
