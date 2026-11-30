@@ -315,6 +315,11 @@ export async function verifyUsOdooPaidEntitlement({
     if (!Array.isArray(dependencies) || dependencies.length !== refundQueries.length + lineQueries.length ||
         dependencies.some(rows => !Array.isArray(rows))) return WAIT("ODOO_DEPENDENCY_READBACK_INCOMPLETE");
     if(dependencies.slice(0,refundQueries.length).some(rows=>rows.length))return WAIT("ODOO_INVOICE_REVERSED");
+    // A paid candidate with missing, malformed, empty or over-limit line IDs
+    // cannot establish uniqueness of the current invoice. Never discard it
+    // and grant on another paid candidate. Preserve known reversal precedence.
+    if (withLines.length !== candidates.length)
+      return WAIT("ODOO_INVOICE_LINES_INCOMPLETE");
     const payable=[];
     for(let i=0;i<withLines.length;i++){
       const {invoice,invoiceId,lineIds}=withLines[i];
