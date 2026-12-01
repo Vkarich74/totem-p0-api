@@ -1,6 +1,8 @@
 // Read-only positive proof for a previously committed US welcome intent.
 // No send, no negative-proof retry. All header matches must be unambiguous.
 const ID=/^[a-zA-Z0-9_-]{1,200}$/;
+// Never coerce opaque provider or RFC identifiers into request strings.
+const validId=v=>typeof v==="string"&&ID.test(v);
 const RFC=/^<totem-owner-opening-[1-9][0-9]*-welcome-v1@totemv\.com>$/;
 const MAIL=/^[^<>\s,;@]+@[^<>\s,;@]+$/;
 function mailbox(v){
@@ -10,14 +12,15 @@ function mailbox(v){
 }
 export async function verifyUsWelcomeGmailSent(gmail,{providerId=null,rfcMessageId,recipient,sender}={}){
  const deny=()=>({verified:false});
- if(!RFC.test(String(rfcMessageId||""))||!mailbox(recipient)||!mailbox(sender)||(providerId!==null&&!ID.test(String(providerId))))return deny();
+ if(typeof rfcMessageId!=="string"||!RFC.test(rfcMessageId)||!mailbox(recipient)||!mailbox(sender)||(providerId!==null&&!validId(providerId)))return deny();
  try{
    // A supplied provider ID cannot hide another SENT message with the same
    // logical RFC ID. Always prove the unique positive match before readback.
    const listed=await gmail.users.messages.list({userId:"me",labelIds:["SENT"],q:"rfc822msgid:"+rfcMessageId,maxResults:2});
    const listing=listed?.data;
-   if(!Array.isArray(listing?.messages)||listing.messages.length!==1||listing.nextPageToken||!ID.test(String(listing.messages[0]?.id||"")))return deny();
-   const id=listing.messages[0].id;
+   if(!Array.isArray(listing?.messages)||listing.messages.length!==1||listing.nextPageToken)return deny();
+   const id=listing.messages[0]?.id;
+   if(!validId(id))return deny();
    if(providerId!==null&&providerId!==id)return deny();
    const found=await gmail.users.messages.get({userId:"me",id,format:"metadata",metadataHeaders:["Message-ID","From","To","Cc","Bcc"]});
    const d=found?.data,headers=d?.payload?.headers;
