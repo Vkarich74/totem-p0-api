@@ -7,6 +7,8 @@ import { assertUsPaidEvidenceForLockedRequest } from "../provision/ownerOpeningC
 
 const UNCERTAIN="OWNER_OPENING_GMAIL_DELIVERY_UNCERTAIN";
 const GMAIL_ID=/^[a-zA-Z0-9_-]{1,200}$/;
+// Provider message IDs are opaque strings, never coerced values.
+const validGmailId=v=>typeof v==="string"&&GMAIL_ID.test(v);
 // Canonical positive numeric IDs and PostgreSQL bigint strings only.
 const toId=v=>{
   if(typeof v!=="number"&&(typeof v!=="string"||!/^[1-9][0-9]*$/.test(v)))return 0;
@@ -139,7 +141,7 @@ export function classifyUsWelcomeDecision(req,rows){
  }
  if(rows.length!==1||!exactIntent(req,rows[0]))requireReconcile();
  const msg=rows[0],d=msg.data;
- if(req.status==="email_sent"&&req.email_status==="sent"&&req.email_sent_at&&msg.status==="sent"&&d.delivery_state==="sent"&&GMAIL_ID.test(String(d.gmail_message_id||"")))
+ if(req.status==="email_sent"&&req.email_status==="sent"&&req.email_sent_at&&msg.status==="sent"&&d.delivery_state==="sent"&&validGmailId(d.gmail_message_id))
    return {kind:"already_sent",request:req,messageId:toId(msg.id),gmailMessageId:d.gmail_message_id};
  requireReconcile();
 }
@@ -162,7 +164,7 @@ async function inspectLockedWelcome(db,id,requireUsScope,sourceAdmin){
 function reconcileCandidate(req,rows,provider){
  if(rows.length!==1||!exactIntent(req,rows[0]))requireReconcile();
  const msg=rows[0],d=msg.data,old=d.gmail_message_id;
- if(old!=null&&(!GMAIL_ID.test(String(old))||(provider&&old!==provider)))requireReconcile();
+ if(old!=null&&(!validGmailId(old)||(provider!=null&&old!==provider)))requireReconcile();
  if(req.status==="email_sent"){
    classifyUsWelcomeDecision(req,rows);
  }else if(!["email_ready","email_failed"].includes(req.status)||!["pending","failed"].includes(msg.status)||!["claimed","uncertain"].includes(d.delivery_state)||req.email_sent_at)requireReconcile();
@@ -340,7 +342,7 @@ async function finalizeTx(db,{requestId,messageId,key,gmailMessageId,
 export async function finalizeOwnerOpeningWelcomeSent({
   pool,requestId,messageId,gmailMessageId,admin,createTrace,writeAudit,requireUsScope=false,sourceAdmin=null}={}){
   assertUsCommercialWriterReleased("welcome");
-  if(!GMAIL_ID.test(String(gmailMessageId||"")))
+  if(!validGmailId(gmailMessageId))
     throw error("GMAIL_MESSAGE_ID_UNVERIFIED");
   const id=toId(requestId),mid=toId(messageId);
   if(!id||!mid)throw error("OWNER_OPENING_WELCOME_INTENT_MISMATCH");
@@ -370,8 +372,7 @@ export async function markOwnerOpeningWelcomeUncertain({
     if(!["email_ready","email_failed"].includes(req.status)||
        !["pending","failed"].includes(msg.status))
       throw error("OWNER_OPENING_WELCOME_STATE_INVALID");
-    const provider=gmailMessageId&&GMAIL_ID.test(String(gmailMessageId))?
-      String(gmailMessageId):null;
+    const provider=validGmailId(gmailMessageId)?gmailMessageId:null;
     const data={delivery_state:"uncertain",error_code:UNCERTAIN,
       ...(provider?{gmail_message_id:provider}:{})};
     const change=await db.query(
@@ -400,8 +401,8 @@ export async function markOwnerOpeningWelcomeUncertain({
 export async function reconcileOwnerOpeningWelcomeSent({
   pool,requestId,gmailMessageId=null,verifyGmailSent,admin,sourceAdmin,createTrace,writeAudit,requireUsScope=true}={}){
   assertUsCommercialWriterReleased("welcome");
-  const id=toId(requestId),provider=gmailMessageId==null?null:String(gmailMessageId);
-  if(!id||(provider!==null&&!GMAIL_ID.test(provider))||typeof verifyGmailSent!=="function"||requireUsScope!==true)
+  const id=toId(requestId),provider=gmailMessageId==null?null:gmailMessageId;
+  if(!id||(provider!==null&&!validGmailId(provider))||typeof verifyGmailSent!=="function"||requireUsScope!==true)
     throw error("OWNER_OPENING_WELCOME_RECONCILE_INPUT_INVALID",400);
   // Snapshot exact existing intent under locks. No provider call inside SQL.
   const expected=await transaction(pool,async db=>{
@@ -410,7 +411,7 @@ export async function reconcileOwnerOpeningWelcomeSent({
   });
   const result=await verifyGmailSent({providerId:provider??expected.oldProvider,rfcMessageId:expected.rfcMessageId,recipient:expected.recipient});
   const verifiedId=result?.providerId;
-  if(!GMAIL_ID.test(String(verifiedId||""))||result?.verified!==true||
+  if(!validGmailId(verifiedId)||result?.verified!==true||
      (provider&&provider!==verifiedId)||(expected.oldProvider&&expected.oldProvider!==verifiedId))
     throw error("GMAIL_SENT_READBACK_UNVERIFIED");
   // Re-lock exact intent; reject changed recipient, identity, source or provider.
