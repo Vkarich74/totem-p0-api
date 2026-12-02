@@ -72,9 +72,9 @@ test("scalar relations and canonical pairs preserve valid manual evidence",async
   const c=await scoped(f);await call(c,0);assert.equal((await verify(c)).status,"PAID_VERIFIED");
  }
 });
-test("billing HOLD remains immutable",async()=>{
+test("online and activation HOLD remain immutable",async()=>{
  const m=new vm.SourceTextModule(source,{context:vm.createContext({})});await m.link(()=>{});await m.evaluate();let calls=0;
- assert.throws(()=>m.namespace.createUsOdooReadOnlyClient({sourcePartnerId:501,fetchImpl:()=>calls++}),/US_ODOO_BILLING_READER_APPROVAL_HOLD/);
+ assert.throws(()=>m.namespace.createUsOdooReadOnlyClient({sourcePartnerId:501,fetchImpl:()=>calls++}),/US_ODOO_BILLING_ORIGIN_MISMATCH/);
  assert.equal(calls,0);
  const f=fixture();const result=await verify(f.client,{...policy,paymentChannel:"online"});
  assert.equal(result.reason,"ODOO_ONLINE_SETTLEMENT_AUTHORITY_HOLD");assert.equal(f.calls.length,0);

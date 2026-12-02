@@ -6,12 +6,12 @@ const MODELS = new Set([
   "account.payment", "payment.transaction",
 ]);
 
-// S01: no Billing reader UID has been approved. This immutable binding is
+// S01 candidate: owner requires one existing administrator (UID2). Application read scope is not native least privilege.
 // deliberately separate from the manual Bridge/source reader and environment.
 // An owner-approved exact existing internal UID requires a reviewed release.
-const APPROVED_BILLING_READER_UID = null;
+const APPROVED_BILLING_READER_UID = 2;
 export function assertUsOdooBillingReaderUid(expectedUid,actualUid){
-  if(!Number.isSafeInteger(expectedUid)||expectedUid<=2||
+  if(!Number.isSafeInteger(expectedUid)||expectedUid<2||
      !Number.isSafeInteger(actualUid)||actualUid!==expectedUid)
     throw new Error("US_ODOO_BILLING_READER_UID_MISMATCH");
   return actualUid;
@@ -292,8 +292,10 @@ function scopedBillingReadClient(c, partner){
 }
 
 export function createUsOdooReadOnlyClient(options={}){
-  if(!Number.isSafeInteger(APPROVED_BILLING_READER_UID)||APPROVED_BILLING_READER_UID<=2)
+  if(APPROVED_BILLING_READER_UID!==2)
     throw new Error("US_ODOO_BILLING_READER_APPROVAL_HOLD");
+  if(options.baseUrl!=="https://totem-platform.odoo.com"||options.database!=="totem-platform")
+    throw new Error("US_ODOO_BILLING_ORIGIN_MISMATCH");
   const c=createReadOnlyClient(MODELS,{allowed_company_ids:[4],company_id:4},options,APPROVED_BILLING_READER_UID);
   return scopedBillingReadClient(c,options.sourcePartnerId);
 }

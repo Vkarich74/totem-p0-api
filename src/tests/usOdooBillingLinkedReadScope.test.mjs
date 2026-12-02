@@ -102,9 +102,9 @@ test("response snapshots cannot be mutated to grant unrelated read",async()=>{
  const args=structuredClone(shapes[4]);args[1][0][2]=[999];
  await assert.rejects(c.searchRead(...args),/US_ODOO_BILLING_LINK_SCOPE_DENIED/);
 });
-test("public reader HOLD and gate trusted partner binding retained",async()=>{
+test("public origin boundary and gate trusted partner binding retained",async()=>{
  const m=new vm.SourceTextModule(source,{context:vm.createContext({})});await m.link(()=>{});await m.evaluate();let calls=0;
- assert.throws(()=>m.namespace.createUsOdooReadOnlyClient({sourcePartnerId:501,fetchImpl:()=>calls++}),/US_ODOO_BILLING_READER_APPROVAL_HOLD/);
+ assert.throws(()=>m.namespace.createUsOdooReadOnlyClient({sourcePartnerId:501,fetchImpl:()=>calls++}),/US_ODOO_BILLING_ORIGIN_MISMATCH/);
  assert.equal(calls,0);assert.match(gate,/sourcePartnerId: Number\(request.source_partner_id\)/);
  assert.match(gate,/const PAID_ACTIVATION_CODE_RELEASE_APPROVED=false/);
 });

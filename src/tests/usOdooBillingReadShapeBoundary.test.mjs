@@ -63,7 +63,7 @@ test("query arrays are snapshotted, accessor and sparse arrays rejected",async()
  assert.throws(()=>f(model,domain,malicious,limit),deny);
  const sparse=[...fields];delete sparse[0];assert.throws(()=>f(model,domain,sparse,limit),deny);
 });
-test("actual current caller field sequences covered; Billing check precedes transport; S01 remains closed",async()=>{
+test("actual current caller field sequences covered; Billing check precedes transport; public origin boundary remains closed",async()=>{
  const m=await graph();
  const literals=s=>s.match(/"[^"]+"/g)?.map(v=>JSON.parse(v))??[];
  // Compare exact field-list literals actually present at call sites.
@@ -71,6 +71,6 @@ test("actual current caller field sequences covered; Billing check precedes tran
  for(const [id,, ,fields] of shapes)assert.ok(lists.some(x=>JSON.stringify(x)===JSON.stringify(fields)),id);
  assert.match(source,/const q=validateUsOdooBillingReadShape\(model,domain,fields,limit\);[\s\S]*?const rows=await c\.searchRead\(q\.model,q\.domain,q\.fields,q\.limit\)/);
  let calls=0;
- assert.throws(()=>m.createUsOdooReadOnlyClient({fetchImpl:()=>{calls++}}),/US_ODOO_BILLING_READER_APPROVAL_HOLD/);
+ assert.throws(()=>m.createUsOdooReadOnlyClient({fetchImpl:()=>{calls++}}),/US_ODOO_BILLING_ORIGIN_MISMATCH/);
  assert.equal(calls,0);
 });

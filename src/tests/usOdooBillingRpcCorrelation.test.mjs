@@ -22,9 +22,9 @@ async function fixture(transform){
  return {client,events,publicFactory:()=>m.namespace.createUsOdooReadOnlyClient(opts)};
 }
 const deny=/US_ODOO_READBACK_UNAVAILABLE/;
-test("Billing transport accepts exact correlated success; actual public approval stays closed",async()=>{
+test("Billing transport accepts exact correlated success; unapproved public origin stays closed",async()=>{
  const f=await fixture(x=>x);
- assert.throws(f.publicFactory,/US_ODOO_BILLING_READER_APPROVAL_HOLD/);
+ assert.throws(f.publicFactory,/US_ODOO_BILLING_ORIGIN_MISMATCH/);
  assert.equal(await f.client.authenticate(),true);
  assert.equal((await f.client.searchRead("sale.order",[["id","=",501]],["id"],2))[0].id,501);
  assert.deepEqual(f.events,["authenticate","execute_kw"]);
