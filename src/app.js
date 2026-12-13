@@ -8,6 +8,7 @@ import crypto from "crypto";
 import Redis from "ioredis";
 
 import { pool } from "./db.js";
+import { mountUsWatchdogSnapshot } from "./routes/internal/usWatchdogSnapshot.js";
 import { buildUsStripeTestWebhookHandler } from "./routes/usStripeTestWebhook.js";
 import { buildUsPayC11LiveConnectWebhook } from "./routes/usPayC11LiveConnectWebhook.js";
 import { buildUsC11LivePaymentWebhook } from "./routes/usPayC11LivePaymentWebhook.js";
@@ -56,6 +57,7 @@ if (process.env.REDIS_URL) {
 const app = express();
 app.set("trust proxy", 1);
 app.locals.redis = redis;
+mountUsWatchdogSnapshot(app);
 
 /* ================= CORS ================= */
 
