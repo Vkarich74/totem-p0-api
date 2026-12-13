@@ -4,6 +4,7 @@ import {createUsOdooApprovedSourceClient} from "../billing/usOdooReadOnlyClient.
 import {registerVerifiedUsOdooSources} from "./usOdooSourceRegistration.js";
 import {validG3ApproverId} from "./usOdooG3SealProof.js";
 
+import { IDS, runtimeReleaseAllowed } from "./authority-policy.mjs";
 const problem=(code,status=409)=>Object.assign(Error(code),{code,status});
 const id=v=>Number.isSafeInteger(v)&&v>0?v:0;
 const relation=v=>Array.isArray(v)&&v.length===2&&typeof v[1]==="string"?id(v[0]):0;
@@ -36,13 +37,14 @@ export function usOdooIntakeEnabled(env=process.env){
 }
 // First real source only. Intake authorization is never a provision/activation grant.
 export function firstManualG3IntakeScope(env=process.env){
+ if(!runtimeReleaseAllowed())return null;
  const raw=env.TOTEM_US_ODOO_G3_FIRST_INTAKE_SCOPE;
  const m=typeof raw==="string"?/^([1-9][0-9]{0,15}):([1-9][0-9]{0,15}):([a-f0-9]{64})$/.exec(raw):null;
  if(!m||!id(Number(m[1]))||!id(Number(m[2]))||
     env.TOTEM_US_ODOO_INTAKE_ENABLED!=="true"||env.TOTEM_US_ODOO_INTAKE_RELEASE_APPROVED!=="true"||
     env.TOTEM_US_ODOO_G3_SEAL_RELEASE_APPROVED!=="true"||
-    env.TOTEM_US_ODOO_G3_OWNER_ADMIN_REVIEW_APPROVED!=="true"||
-    env.TOTEM_US_ODOO_G3_REVIEWER_UIDS!=="2"||
+    env.TOTEM_US_ODOO_G3_INDEPENDENT_AUTHORITY_REVIEW_APPROVED!=="true"||
+    env.TOTEM_US_ODOO_G3_REVIEWER_UIDS!==String(IDS.reviewer)||
     env.TOTEM_US_ODOO_G3_MANUAL_EVIDENCE_RELEASE_APPROVED!=="true")return null;
  const token=env.TOTEM_US_ODOO_G3_INTAKE_TOKEN;
  if(typeof token!=="string"||!/^[\x21-\x7e]{32,4096}$/.test(token)||token===str(env.ODOO_BRIDGE_TOKEN))return null;
@@ -53,7 +55,7 @@ export function firstManualG3IntakeMatches(body,env=process.env,purpose="intake"
  const scope=firstManualG3IntakeScope(env),e=body?.evidence,l=e?.lead,p=e?.partner;
  return Boolean(scope&&body?._model==="crm.lead"&&body.market_code==="US"&&body.evidence_version==="g3_owner_admin_evidence_v2"&&
  body._id===scope.leadId&&e?.purpose===purpose&&e.request_id===null&&
- e.company_id===4&&e.website_id===5&&e.team_id===8&&e.actor_uid===2&&
+ e.company_id===4&&e.website_id===5&&e.team_id===8&&e.actor_uid===IDS.reader&&
  l?.id===scope.leadId&&relation(l.x_totem_us_source_partner_id)===scope.partnerId&&
  relation(l.partner_id)===scope.partnerId&&p?.id===scope.partnerId&&
  p.x_totem_us_profile_status==="approved"&&p.x_totem_us_approval_revision==="1"&&

@@ -1,3 +1,4 @@
+import { MODE } from "../../services/provision/authority-policy.mjs";
 import {readUsOwnerQueueStats,readUsOwnerQueuePage,ownerQueueScope} from "../../services/provision/ownerOpeningQueueRead.js";
 import {usManualReleaseHold,inspectUsManualActivationWelcome} from "../../services/provision/usManualActivationWelcome.js";
 import {isUsAdminCommercialRoute,activateUsAdminRequest,assertUsAdminWelcomePreview,sendUsAdminWelcome,reconcileUsAdminWelcome} from "./usAdminCommercialRoutes.js";
@@ -1403,8 +1404,8 @@ export async function createVerifiedUsIntakeRequest(db,verified,proof){
      verified.proof.partner_id!==proof.source_partner_id||verified.proof.source_request_id!==proof.source_request_id)
     throw Object.assign(new Error("US_ODOO_SOURCE_SCOPE_INVALID"),{code:"US_ODOO_SOURCE_SCOPE_INVALID",status:409});
   const scope=firstManualG3IntakeScope(),p=verified.provenance;
-  const manual=p?.authority_mode==="owner_admin_attested_readback_v2";
-  const firstIntake=Boolean(manual&&scope&&verified.intake.market_code==="US"&&
+  const manual=p?.authority_mode===MODE||p?.authority_mode==="owner_admin_attested_readback_v2";
+  const firstIntake=Boolean(p?.authority_mode===MODE&&scope&&verified.intake.market_code==="US"&&
     p.purpose==="intake"&&p.request_id===null&&p.odoo_lead_id===scope.leadId&&
     p.source_partner_id===scope.partnerId&&proof.source_partner_id===scope.partnerId&&
     p.source_revision==="1"&&p.source_hash===scope.sourceHash&&

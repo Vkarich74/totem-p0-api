@@ -4,7 +4,8 @@ import {verifyManualG3Evidence,manualG3EvidenceEnabled} from "./usG3ManualEviden
 import {createG3TargetGeoReader,usOdooIntakeEnabled} from "./usApprovedOdooSalonIntake.js";
 import {sameG3Seal} from "./usOdooG3SealProof.js";
 import {US_COUNTRY_PACK} from "../../market-context/country-packs/US.js";
-const MODE="owner_admin_attested_readback_v2";
+import { MODE } from "./authority-policy.mjs";
+const LEGACY_MODE="owner_admin_attested_readback_v2";
 const receipts=new WeakSet();
 const fail=()=>{throw Object.assign(Error("US_ODOO_G3_MANUAL_REQUEST_PROOF_REQUIRED"),{code:"US_ODOO_G3_MANUAL_REQUEST_PROOF_REQUIRED",status:409});};
 // Accept canonical PostgreSQL bigint strings, never coercible containers or booleans.
@@ -14,7 +15,7 @@ const id=x=>{
 };
 const str=x=>String(x??"");
 const proof=r=>r?.precheck_result_json?.odoo_source_proof;
-export const isManualG3Request=r=>proof(r)?.authority_mode===MODE||
+export const isManualG3Request=r=>[MODE,LEGACY_MODE].includes(proof(r)?.authority_mode)||
  (r?.source_namespace==="odoo_online"&&proof(r)?.source_approved_by_id===2);
 // Explicit source scope also blocks an incomplete or mislabeled imported USA row.
 export const isScopedUsOdooRequest=r=>Boolean(r?.source_namespace==="odoo_online"&&
