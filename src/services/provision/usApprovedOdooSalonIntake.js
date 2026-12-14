@@ -4,7 +4,7 @@ import {createUsOdooApprovedSourceClient} from "../billing/usOdooReadOnlyClient.
 import {registerVerifiedUsOdooSources} from "./usOdooSourceRegistration.js";
 import {validG3ApproverId} from "./usOdooG3SealProof.js";
 
-import { IDS, runtimeReleaseAllowed } from "./authority-policy.mjs";
+import { IDS } from "./authority-policy.mjs";
 const problem=(code,status=409)=>Object.assign(Error(code),{code,status});
 const id=v=>Number.isSafeInteger(v)&&v>0?v:0;
 const relation=v=>Array.isArray(v)&&v.length===2&&typeof v[1]==="string"?id(v[0]):0;
@@ -35,31 +35,49 @@ export function usOdooIntakeEnabled(env=process.env){
    env.TOTEM_US_ADMIN_MANUAL_ACTIVATION==="true" &&
    env.TOTEM_US_ODOO_G3_SEAL_RELEASE_APPROVED==="true";
 }
-// First real source only. Intake authorization is never a provision/activation grant.
-export function firstManualG3IntakeScope(env=process.env){
- if(!runtimeReleaseAllowed())return null;
- const raw=env.TOTEM_US_ODOO_G3_FIRST_INTAKE_SCOPE;
- const m=typeof raw==="string"?/^([1-9][0-9]{0,15}):([1-9][0-9]{0,15}):([a-f0-9]{64})$/.exec(raw):null;
- if(!m||!id(Number(m[1]))||!id(Number(m[2]))||
-    env.TOTEM_US_ODOO_INTAKE_ENABLED!=="true"||env.TOTEM_US_ODOO_INTAKE_RELEASE_APPROVED!=="true"||
+// First Salon only: an explicit server-owned grant; broad and legacy Intake stay HOLD.
+const firstScopeKeys=["companyId","siteId","teamId","partnerId","leadId","revision","sourceHash","ownerType","notBefore","expiresAt","kid","fingerprint"];
+const retiredFirstKid="g3-owner-admin-bcaa4bc9cc44e5ad02e0e23c";
+const retiredFirstFingerprint="bcaa4bc9cc44e5ad02e0e23ca046d31c3be2f82718efddef2ad472aaff18fde3";
+export function firstManualG3IntakeScope(env=process.env,now=Date.now()){
+ if(env.TOTEM_US_ODOO_M_COMMAND_RELEASE==="true"||env.TOTEM_US_ADMIN_MANUAL_ACTIVATION==="true"||
+    env.TOTEM_US_ODOO_INTAKE_ENABLED==="true"||env.TOTEM_US_ODOO_INTAKE_RELEASE_APPROVED==="true"||
     env.TOTEM_US_ODOO_G3_SEAL_RELEASE_APPROVED!=="true"||
     env.TOTEM_US_ODOO_G3_INDEPENDENT_AUTHORITY_REVIEW_APPROVED!=="true"||
     env.TOTEM_US_ODOO_G3_REVIEWER_UIDS!==String(IDS.reviewer)||
     env.TOTEM_US_ODOO_G3_MANUAL_EVIDENCE_RELEASE_APPROVED!=="true")return null;
+ const raw=env.TOTEM_US_ODOO_G3_FIRST_INTAKE_SCOPE;
+ if(typeof raw!=="string"||raw.length>1024)return null;
+ let s;try{s=JSON.parse(raw);}catch{return null;}
+ if(!s||typeof s!=="object"||Array.isArray(s)||Object.keys(s).length!==firstScopeKeys.length||
+    !firstScopeKeys.every(k=>Object.hasOwn(s,k))||
+    s.companyId!==IDS.company||s.siteId!==IDS.site||s.teamId!==IDS.team||
+    s.ownerType!=="salon"||s.revision!=="1"||
+    ![s.partnerId,s.leadId,s.notBefore,s.expiresAt,now].every(id)||
+    s.notBefore>now||s.expiresAt<=now||s.expiresAt-s.notBefore>300000||
+    typeof s.sourceHash!=="string"||!/^[a-f0-9]{64}$/.test(s.sourceHash)||
+    typeof s.kid!=="string"||!/^[A-Za-z0-9_-]{1,64}$/.test(s.kid)||s.kid===retiredFirstKid||
+    typeof s.fingerprint!=="string"||!/^[a-f0-9]{64}$/.test(s.fingerprint)||s.fingerprint===retiredFirstFingerprint||
+    s.kid!==env.TOTEM_US_ODOO_G3_MANUAL_EVIDENCE_KID||s.fingerprint!==env.TOTEM_US_ODOO_G3_MANUAL_EVIDENCE_SPKI_SHA256)return null;
  const token=env.TOTEM_US_ODOO_G3_INTAKE_TOKEN;
  if(typeof token!=="string"||!/^[\x21-\x7e]{32,4096}$/.test(token)||token===str(env.ODOO_BRIDGE_TOKEN))return null;
- return Object.freeze({partnerId:Number(m[1]),leadId:Number(m[2]),sourceHash:m[3]});
+ return Object.freeze(s);
 }
 export function firstManualG3IntakeMatches(body,env=process.env,purpose="intake"){
  if(!["intake","reconcile"].includes(purpose))return false;
  const scope=firstManualG3IntakeScope(env),e=body?.evidence,l=e?.lead,p=e?.partner;
- return Boolean(scope&&body?._model==="crm.lead"&&body.market_code==="US"&&body.evidence_version==="g3_owner_admin_evidence_v2"&&
- body._id===scope.leadId&&e?.purpose===purpose&&e.request_id===null&&
- e.company_id===4&&e.website_id===5&&e.team_id===8&&e.actor_uid===IDS.reader&&
- l?.id===scope.leadId&&relation(l.x_totem_us_source_partner_id)===scope.partnerId&&
- relation(l.partner_id)===scope.partnerId&&p?.id===scope.partnerId&&
- p.x_totem_us_profile_status==="approved"&&p.x_totem_us_approval_revision==="1"&&
- l.x_totem_us_source_hash===scope.sourceHash&&l.x_totem_us_source_revision==="1");
+ return Boolean(scope&&body?._model==="crm.lead"&&body.market_code==="US"&&body.kid===scope.kid&&
+ body.evidence_version==="g3_owner_admin_evidence_v2"&&body._id===scope.leadId&&
+ e?.purpose===purpose&&e.request_id===null&&e.target===null&&e.installation==="totem-platform"&&
+ e.company_id===scope.companyId&&e.website_id===scope.siteId&&e.team_id===scope.teamId&&e.actor_uid===IDS.reader&&
+ id(e.observed_start_ms)&&id(e.observed_end_ms)&&e.observed_start_ms>=scope.notBefore&&e.observed_end_ms<scope.expiresAt&&
+ l?.id===scope.leadId&&l.x_totem_us_owner_type===scope.ownerType&&l.x_totem_us_website_id===scope.siteId&&
+ relation(l.company_id)===scope.companyId&&relation(l.team_id)===scope.teamId&&relation(l.stage_id)===82&&
+ relation(l.x_totem_us_source_partner_id)===scope.partnerId&&relation(l.partner_id)===scope.partnerId&&
+ p?.id===scope.partnerId&&p.x_totem_us_account_kind===scope.ownerType&&relation(p.company_id)===scope.companyId&&
+ relation(p.website_id)===scope.siteId&&relation(p.x_totem_us_approved_by_id)===IDS.reviewer&&
+ p.x_totem_us_profile_status==="approved"&&p.x_totem_us_approval_revision===scope.revision&&
+ l.x_totem_us_source_hash===scope.sourceHash&&l.x_totem_us_source_revision===scope.revision);
 }
 
 // Existing legacy bridge can use query token. The new US branch cannot.
