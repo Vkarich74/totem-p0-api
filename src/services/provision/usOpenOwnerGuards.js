@@ -1,4 +1,5 @@
 import {assertUsImportedMasterProvision} from "./usImportedMasterProvision.js";
+import {readStoredManualSalonContact} from "./usG3ManualRequestReceipt.js";
 import { US_COUNTRY_PACK } from "../../market-context/country-packs/US.js";
 import { US_GEO_VERSION, US_GEO_RUNTIME_SHA256, US_GEO_BORDER_REVIEW_METERS } from "../usAddressGeoVerification.service.js";
 
@@ -52,7 +53,8 @@ export async function assertUsOpenOwnerContract(db, request, {masterReceipt=null
   }
   const normalized = request?.precheck_result_json?.normalized || {};
   const rawPhone = String(request.phone_normalized || request.phone_raw || "").trim();
-  const contact = US_COUNTRY_PACK.normalizeBusinessPhone(rawPhone);
+  const separate=readStoredManualSalonContact(request);
+  const contact = separate?{ok:true,phone:separate.identity}:US_COUNTRY_PACK.normalizeBusinessPhone(rawPhone);
   if (!contact.ok || contact.phone !== String(request.phone_normalized || "").trim()) {
     throw problem("INVALID_US_PHONE");
   }

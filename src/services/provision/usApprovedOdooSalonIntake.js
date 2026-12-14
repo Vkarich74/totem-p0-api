@@ -5,6 +5,8 @@ import {registerVerifiedUsOdooSources} from "./usOdooSourceRegistration.js";
 import {validG3ApproverId} from "./usOdooG3SealProof.js";
 
 import { IDS } from "./authority-policy.mjs";
+import {normalizeContactPhone} from "../contactPhone.js";
+import {US_COUNTRY_PACK} from "../../market-context/country-packs/US.js";
 const problem=(code,status=409)=>Object.assign(Error(code),{code,status});
 const id=v=>Number.isSafeInteger(v)&&v>0?v:0;
 const relation=v=>Array.isArray(v)&&v.length===2&&typeof v[1]==="string"?id(v[0]):0;
@@ -150,7 +152,9 @@ export function canonicalG3Projection(p,{reviewerIds,now=Date.now(),env=process.
  business_zip:text(p.x_totem_us_business_zip),business_country:mode==="existing_salon"?null:"US",
  business_slug:text(p.x_totem_us_business_slug),business_description:text(p.x_totem_us_business_description),
  business_website:text(p.x_totem_us_business_website)};
- if(!phoneOK(d.identity_phone)||d.email!==d.email.toLowerCase()||!/^[^@\s]+@[^@\s]+$/.test(d.email)||d.email.length>254)fail("IDENTITY");
+ const separateSalon=distinctContact===true&&mode==="salon";
+ const identity=separateSalon?normalizeContactPhone(d.identity_phone):null;
+ if(!(separateSalon?(identity.ok&&identity.phone===d.identity_phone):phoneOK(d.identity_phone))||d.email!==d.email.toLowerCase()||!/^[^@\s]+@[^@\s]+$/.test(d.email)||d.email.length>254)fail("IDENTITY");
  if(kind==="salon"){
   if(["master_slug","master_specialty","master_bio","target_salon_partner_id","target_salon_slug"].some(k=>d[k]!==null))fail("STALE_MASTER");
  }else if(!slugOK(d.master_slug)||!d.master_specialty||d.master_specialty.length>120)fail("MASTER");
@@ -160,7 +164,8 @@ export function canonicalG3Projection(p,{reviewerIds,now=Date.now(),env=process.
   if(d.target_salon_partner_id!==null||d.target_salon_slug!==null||!d.business_name||!d.business_street||!d.business_city||
     !id(d.business_state_id)||!/^[A-Z]{2}$/.test(d.business_state_code??"")||!/^\d{5}(?:-\d{4})?$/.test(d.business_zip??"")||
     !slugOK(d.business_slug)||d.business_slug===d.master_slug||!phoneOK(d.business_phone)||
-    (!distinctContact && d.business_phone!==d.identity_phone))fail("BUSINESS");
+    (!distinctContact && d.business_phone!==d.identity_phone)||
+    (separateSalon&&US_COUNTRY_PACK.normalizeBusinessPhone(d.business_phone).phone!==d.business_phone))fail("BUSINESS");
  }
  return Object.freeze(d);
 }

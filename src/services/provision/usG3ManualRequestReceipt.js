@@ -4,6 +4,7 @@ import {verifyManualG3Evidence,manualG3EvidenceEnabled} from "./usG3ManualEviden
 import {createG3TargetGeoReader,usOdooIntakeEnabled} from "./usApprovedOdooSalonIntake.js";
 import {sameG3Seal} from "./usOdooG3SealProof.js";
 import {US_COUNTRY_PACK} from "../../market-context/country-packs/US.js";
+import {normalizeContactPhone} from "../contactPhone.js";
 import { MODE } from "./authority-policy.mjs";
 import {readManualAdminCommandScope,scopeMatchesRequest,identicalCommandScope} from "./usG3ManualAdminCommandScope.mjs";
 const LEGACY_MODE="owner_admin_attested_readback_v2";
@@ -23,6 +24,22 @@ export const isScopedUsOdooRequest=r=>Boolean(r?.source_namespace==="odoo_online
  (Number(r.source_company_id)===4||Number(r.source_website_id)===5||
   String(r?.precheck_result_json?.normalized?.market_code??"").trim().toUpperCase()==="US"||
   String(r?.precheck_result_json?.market_code??"").trim().toUpperCase()==="US"));
+// Stored source-scoped contact data is not a release or a mutation receipt.
+export function readStoredManualSalonContact(r){
+ const p=proof(r),c=r?.precheck_result_json?.odoo_business_contact;
+ if(r?.source_namespace!=="odoo_online"||id(r.source_company_id)!==4||
+    id(r.source_website_id)!==5||r.owner_type!=="salon"||
+    r.precheck_result_json?.normalized?.market_code!=="US"||
+    p?.authority_mode!==MODE||p.entry_mode!=="salon"||p.role_set!=="salon"||
+    !id(r.source_partner_id)||id(p.source_partner_id)!==id(r.source_partner_id)||
+    p.source_revision!=="1"||!c)return null;
+ if(typeof c!=="object"||Array.isArray(c)||Object.keys(c).length!==1)fail();
+ const identity=normalizeContactPhone(r.phone_normalized);
+ const business=US_COUNTRY_PACK.normalizeBusinessPhone(c.phone);
+ if(!identity.ok||identity.phone!==r.phone_normalized||
+    !business.ok||business.phone!==c.phone)fail();
+ return Object.freeze({identity:identity.phone,business:business.phone});
+}
 export function assertUsOdooDispatchHold(r,env=process.env){
  if(isScopedUsOdooRequest(r)&&!usOdooIntakeEnabled(env))
   throw Object.assign(Error("US_ODOO_DISPATCH_RELEASE_HOLD"),{code:"US_ODOO_DISPATCH_RELEASE_HOLD",status:409});
@@ -37,13 +54,17 @@ function compare(r,v){
     (typeof contact!=="object"||Array.isArray(contact)||Object.keys(contact).length!==1||contact.phone!==v.businessContact.phone):
     v.businessContact.phone!==i?.phone))fail();
  const n=r?.precheck_result_json?.normalized;
- if(!p||!a||!i||!n||p.authority_mode!==MODE||a.authority_mode!==MODE||
+ const separateSalon=Boolean(v?.businessContact&&a?.entry_mode==="salon"&&a?.role_set==="salon");
+ const identity=separateSalon?normalizeContactPhone(i?.phone):US_COUNTRY_PACK.normalizeBusinessPhone(i?.phone);
+ const stored=separateSalon&&contact?readStoredManualSalonContact(r):null;
+ if(separateSalon&&contact&&(!stored||stored.business!==v.businessContact.phone))fail();
+ if(!identity.ok||!p||!a||!i||!n||p.authority_mode!==MODE||a.authority_mode!==MODE||
  r.source_namespace!=="odoo_online"||id(r.source_company_id)!==4||id(r.source_website_id)!==5||
  n.market_code!=="US"||r.owner_type!==i.owner_type||v.proof.owner_type!==r.owner_type||
  id(r.source_partner_id)!==v.proof.partner_id||r.source_request_id!==v.proof.source_request_id||
  !sameG3Seal(p,a)||keys.some(k=>(p[k]??null)!==(a[k]??null))||
  r.slug_final!==i.slug_requested||r.name!==i.name||r.email!==i.email||
- r.phone_normalized!==US_COUNTRY_PACK.normalizeBusinessPhone(i.phone).phone||
+ r.phone_normalized!==identity.phone||
  str(r.city)!==str(i.city)||str(r.address)!==str(i.address)||str(r.description)!==str(i.description)||
  (r.owner_type==="master"&&(r.salon_slug!==i.salon_slug||r.work_mode!=="attached_to_salon"||str(r.specialization)!==str(i.specialization)))||
  (r.owner_type==="salon"&&(n.state_code!==i.state_code||n.postal_code!==i.postal_code)))fail();

@@ -6,7 +6,7 @@ import {usManualReleaseHold,inspectUsManualActivationWelcome} from "../../servic
 import {isUsAdminCommercialRoute,activateUsAdminRequest,assertUsAdminWelcomePreview,sendUsAdminWelcome,reconcileUsAdminWelcome} from "./usAdminCommercialRoutes.js";
 import {assertCanonicalUsProvisionResult} from "../../services/provision/usCanonicalSourceBoundary.js";
 import {validG3Seal,sameG3Seal} from "../../services/provision/usOdooG3SealProof.js";
-import {hasManualG3Envelope,prepareManualG3RequestReceipt,assertManualG3RequestReceipt,isManualG3Request,isScopedUsOdooRequest,assertUsOdooDispatchHold} from "../../services/provision/usG3ManualRequestReceipt.js";
+import {hasManualG3Envelope,prepareManualG3RequestReceipt,assertManualG3RequestReceipt,isManualG3Request,isScopedUsOdooRequest,assertUsOdooDispatchHold,readStoredManualSalonContact} from "../../services/provision/usG3ManualRequestReceipt.js";
 import {prepareUsImportedMasterReceipt} from "../../services/provision/usImportedMasterProvision.js";
 import {isUsOdooIntakeHint,registerApprovedUsOdooSalon,firstManualG3IntakeScope,readCommittedManualG3Intake} from "../../services/provision/usApprovedOdooSalonIntake.js";
 import {kgSharedMasterEnabled,isKgSharedMasterCandidate,readKgSharedMasterCandidate,kgSharedMasterProof,assertKgSharedMasterPending,assertKgSharedMasterActivation} from "../../services/provision/kgSharedMasterIdentity.js";
@@ -20,7 +20,7 @@ import { google } from "googleapis";
 import { createSalonCanonical } from "../../services/provision/createSalonCanonical.js";
 import { createMasterCanonical } from "../../services/provision/createMasterCanonical.js";
 import { bindMasterToSalonCanonical } from "../../services/provision/bindMasterToSalonCanonical.js";
-import { normalizeContactPhoneForBusiness } from "../../services/contactPhone.js";
+import { normalizeContactPhone, normalizeContactPhoneForBusiness } from "../../services/contactPhone.js";
 import { assertAdminOpeningMarketPolicy } from "./adminMarketsContract.js";
 import { requireActiveAdminMarket } from "./adminMarketsContract.js";
 import { US_COUNTRY_PACK } from "../../market-context/country-packs/US.js";
@@ -289,7 +289,8 @@ export async function buildOpenOwnerPrecheck(pool, body = {}, options = {}){
     return { ok: true, valid: false, error: "PRECHECK_FAILED", errors: [policyError.code || "ADMIN_MARKET_UNAVAILABLE"], normalized: { market_code: marketCode || null }, checks: [] };
   }
   const phoneResult = marketCode === "US"
-    ? US_COUNTRY_PACK.normalizeBusinessPhone(phoneRaw)
+    ? (options?.[VERIFIED_US_FIRST_INTAKE]===true&&ownerType==="salon"
+      ? normalizeContactPhone(phoneRaw) : US_COUNTRY_PACK.normalizeBusinessPhone(phoneRaw))
     : await normalizeContactPhoneForBusiness(pool, phoneRaw, {
       marketCode,
       required: !allowMissingPhone,
@@ -1057,7 +1058,7 @@ async function inspectUsProvisionRecovery(db,r){
     principalId=parent[0].id;
   }else if(users.length)return held("US_RECOVERY_IDENTITY_EXISTS");
   const entity=r.owner_type==="salon"
-    ? await db.query("SELECT id FROM public.salons WHERE lower(slug)=lower($1) OR phone=$2 LIMIT 1",[r.slug_final,r.phone_normalized])
+    ? await db.query("SELECT id FROM public.salons WHERE lower(slug)=lower($1) OR phone=$2 LIMIT 1",[r.slug_final,readStoredManualSalonContact(r)?.business??r.phone_normalized])
     : await db.query("SELECT id FROM public.masters WHERE lower(slug)=lower($1) OR user_id=$2 LIMIT 1",[r.slug_final,principalId]);
   if(entity.rows.length)return held("US_RECOVERY_ENTITY_EXISTS");
   const revision=(await db.query("SELECT updated_at::text AS revision FROM public.owner_opening_requests WHERE id=$1",[r.id])).rows[0]?.revision;
@@ -1423,7 +1424,7 @@ export async function createVerifiedUsIntakeRequest(db,verified,proof){
     odoo_source_proof:verified.provenance};
   if(firstIntake&&proof.owner_type==="salon"){
     const business=verified.businessContact?.phone;
-    if(typeof business!=="string"||!/^\+1[2-9]\d{2}[2-9]\d{6}$/.test(business))
+    if(typeof business!=="string"||US_COUNTRY_PACK.normalizeBusinessPhone(business).phone!==business)
       throw Object.assign(new Error("US_ODOO_INTAKE_BUSINESS_CONTACT_REQUIRED"),{code:"US_ODOO_INTAKE_BUSINESS_CONTACT_REQUIRED",status:409});
     stored.odoo_business_contact={phone:business};
   }

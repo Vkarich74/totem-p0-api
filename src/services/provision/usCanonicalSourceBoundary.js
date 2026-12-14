@@ -1,4 +1,4 @@
-import {assertUsOdooDispatchHold,assertManualG3RequestReceipt,isScopedUsOdooRequest,isManualG3Request} from "./usG3ManualRequestReceipt.js";
+import {assertUsOdooDispatchHold,assertManualG3RequestReceipt,isScopedUsOdooRequest,isManualG3Request,readStoredManualSalonContact} from "./usG3ManualRequestReceipt.js";
 import {assertUsImportedMasterProvision} from "./usImportedMasterProvision.js";
 const err=code=>Object.assign(Error(code),{code,status:409});
 // Canonical numeric IDs and PostgreSQL bigint strings only; no coercion.
@@ -38,7 +38,9 @@ export async function assertCanonicalUsSalonCreate(db,input,{receipt=null,admin=
   throw err("US_ODOO_CANONICAL_SALON_INPUT_CHANGED");
  const conflicts=await db.query("SELECT id FROM public.auth_users WHERE lower(email)=lower($1) OR phone=$2 FOR UPDATE",[input.email,input.phone]);
  if(conflicts.rows.length)throw err("US_ODOO_CANONICAL_SALON_IDENTITY_CONFLICT");
- const salons=await db.query("SELECT id FROM public.salons WHERE lower(slug)=lower($1) OR phone=$2 FOR UPDATE",[input.salon_slug,input.phone]);
+ const separate=readStoredManualSalonContact(r);
+ if(separate&&receipt.verified?.businessContact?.phone!==separate.business)throw err("US_ODOO_CANONICAL_SALON_INPUT_CHANGED");
+ const salons=await db.query("SELECT id FROM public.salons WHERE lower(slug)=lower($1) OR phone=$2 FOR UPDATE",[input.salon_slug,separate?.business??input.phone]);
  if(salons.rows.length)throw err("US_ODOO_CANONICAL_SALON_ENTITY_CONFLICT");
  return true;
 }
@@ -51,6 +53,7 @@ export async function assertCanonicalUsProvisionResult(db,r,{ownerId,authUserId,
  if(r.owner_type==="salon"){
   if(!assertManualG3RequestReceipt(r,manualReceipt,{purpose:"provision",admin,env,canonicalProvision:true}))
    throw err("US_ODOO_SALON_SOURCE_REQUIRED");
+  const separate=readStoredManualSalonContact(r);
   const q=await db.query(`SELECT s.id FROM public.salons s
    JOIN public.auth_users a ON a.id=$2
    JOIN public.owner_salon os ON os.salon_id=s.id AND os.owner_id=a.id::text
@@ -58,10 +61,10 @@ export async function assertCanonicalUsProvisionResult(db,r,{ownerId,authUserId,
    JOIN public.markets m ON m.id=t.market_id
    WHERE s.id=$1 AND s.slug=$3 AND s.status='draft' AND a.role='salon_admin' AND a.enabled=false
    AND a.salon_id=s.id::text AND a.salon_slug=s.slug AND a.master_id IS NULL AND a.master_slug IS NULL
-   AND lower(a.email)=lower($4) AND a.phone=$5 AND os.status='active'
+   AND lower(a.email)=lower($4) AND a.phone=$5 AND ($6::text IS NULL OR s.phone=$6) AND os.status='active'
    AND m.code='US' AND m.country_code='US' AND m.active=true AND COALESCE(t.currency_override,m.default_currency)='USD'
    AND (SELECT count(*) FROM public.owner_salon x WHERE x.salon_id=s.id)=1
-   FOR UPDATE OF s,a,os,t,m`,[ownerId,authUserId,r.slug_final,r.email,r.phone_normalized]);
+   FOR UPDATE OF s,a,os,t,m`,[ownerId,authUserId,r.slug_final,r.email,r.phone_normalized,separate?.business??null]);
   if(q.rows.length!==1)throw err("US_ODOO_CANONICAL_SALON_RESULT_MISMATCH");
   return;
  }

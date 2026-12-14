@@ -7,7 +7,7 @@ import {
 import {
   ensureSalonMarketBinding,
 } from "../../market-context/BusinessContext.js";
-import { normalizeContactPhoneForBusiness } from "../contactPhone.js";
+import { normalizeContactPhone, normalizeContactPhoneForBusiness } from "../contactPhone.js";
 import { US_COUNTRY_PACK } from "../../market-context/country-packs/US.js";
 import {
   buildCanonicalProvisionResponse,
@@ -254,8 +254,12 @@ export async function createSalonCanonical({ pool, payload, dbClient = null, man
   try{
     if (ownsTransaction) await db.query("BEGIN");
 
+    // Normalization alone grants nothing; canonical source and receipt checks
+    // still control scoped writes before the business contact is derived.
+    const separateSalon=input.market_code==="US"&&Boolean(manualReceipt?.commandScope&&
+      manualReceipt?.verified?.provenance?.entry_mode==="salon"&&manualReceipt.verified.businessContact);
     const phoneResult = input.market_code === "US"
-      ? US_COUNTRY_PACK.normalizeBusinessPhone(input.phone)
+      ? (separateSalon?normalizeContactPhone(input.phone):US_COUNTRY_PACK.normalizeBusinessPhone(input.phone))
       : await normalizeContactPhoneForBusiness(db, input.phone, {
         marketCode: input.market_code || "",
         required: false,
@@ -267,6 +271,14 @@ export async function createSalonCanonical({ pool, payload, dbClient = null, man
     }
     input.phone = phoneResult.phone;
     const scopedSource=await assertCanonicalUsSalonCreate(db,input,{receipt:manualReceipt,admin:receiptAdmin,externalTransaction:Boolean(dbClient)});
+    let salonPhone=input.phone;
+    if(separateSalon){
+      const supplied=manualReceipt.verified.businessContact.phone;
+      const business=US_COUNTRY_PACK.normalizeBusinessPhone(supplied);
+      if(!scopedSource||!business.ok||business.phone!==supplied)
+        throw Object.assign(Error("US_ODOO_CANONICAL_SALON_CONTACT_INVALID"),{code:"US_ODOO_CANONICAL_SALON_CONTACT_INVALID",status:409});
+      salonPhone=business.phone;
+    }
 
     const existingUser = await findExistingAuthUser(db, input.email, "salon_admin");
 
@@ -359,7 +371,7 @@ export async function createSalonCanonical({ pool, payload, dbClient = null, man
         finalSalonSlug,
         input.salon_name,
         input.city,
-        input.phone,
+        salonPhone,
         input.description,
         input.logo_url,
         input.cover_url,
