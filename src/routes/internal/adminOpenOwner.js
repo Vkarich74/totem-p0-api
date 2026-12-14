@@ -1,4 +1,4 @@
-import {readManualAdminCommandScope,scopeMatchesRequest,eligibleManualCommand,manualPurposes} from "../../services/provision/usG3ManualAdminCommandScope.mjs";
+import {readManualAdminCommandScope,scopeMatchesRequest,eligibleManualCommand,manualPurposes,identicalCommandScope} from "../../services/provision/usG3ManualAdminCommandScope.mjs";
 import {createManualCommandHandoff} from "../../services/provision/usG3ManualAdminCommandHandoff.mjs";
 import { MODE } from "../../services/provision/authority-policy.mjs";
 import {readUsOwnerQueueStats,readUsOwnerQueuePage,ownerQueueScope} from "../../services/provision/ownerOpeningQueueRead.js";
@@ -1552,15 +1552,19 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
   });
   r.post(base+"/prepare",async(req,res)=>{
     res.set("Cache-Control","no-store");
-    const id=manualTarget(req),purpose=req.body?.evidence?.purpose,s=grant(req,purpose,id);
+    const id=manualTarget(req),purpose=req.body?.evidence?.purpose;
+    const ctx=req.manualMPrepare;
+    const admin=ctx?.admin??req.admin;
+    const s=readManualAdminCommandScope({purpose,requestId:id,admin});
+    if(ctx&&!identicalCommandScope(ctx.scope,s))return reply(res,403,"MANUAL_COMMAND_NOT_ADMITTED");
     if(!s||purpose==="reject"||!Buffer.isBuffer(req.usG3RawBody))return reply(res,403,"MANUAL_COMMAND_NOT_ADMITTED");
     try{
       const row=await readManualTarget(pool,id);
       if(!scopeMatchesRequest(s,row)||!eligibleManualCommand(row,purpose))return reply(res,409,"MANUAL_COMMAND_NOT_ADMITTED");
       await requireActiveAdminMarket(pool,"US");
       if(await priorClaim(pool,id,purpose))return reply(res,409,"MANUAL_COMMAND_READBACK_REQUIRED");
-      const checked=await prepareManualG3RequestReceipt(pool,id,{raw:req.usG3RawBody,purpose,admin:req.admin,allowCommandScope:true});
-      if(!checked?.commandScope||!handoff.stage(s,req.usG3RawBody,checked))return reply(res,409,"MANUAL_COMMAND_NOT_READY");
+      const checked=await prepareManualG3RequestReceipt(pool,id,{raw:req.usG3RawBody,purpose,admin,allowCommandScope:true});
+      if(!identicalCommandScope(checked?.commandScope,s)||!handoff.stage(s,req.usG3RawBody,checked))return reply(res,409,"MANUAL_COMMAND_NOT_READY");
       return res.status(202).json({ok:true,request_id:String(id),purpose,state:"WAIT_HUMAN"});
     }catch(e){return reply(res,e?.statusCode||e?.status||409,"MANUAL_COMMAND_EVIDENCE_UNAVAILABLE");}
   });

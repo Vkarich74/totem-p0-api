@@ -4,7 +4,7 @@ import {canonicalBytes,parseCanonical,signingBytes,unsignedBody,exact,same,isId,
 import {canonicalG3Projection,hashG3Projection,checkLead,checkPartner,checkProjectionLead,buildVerifiedG3Roles,usOdooIntakeEnabled,assertUsOdooIntakeHeader,firstManualG3IntakeScope,firstManualG3IntakeMatches} from "./usApprovedOdooSalonIntake.js";
 import {LEAD_FIELDS,PROFILE_FIELDS} from "../billing/usOdooReadOnlyClient.js";
 import { IDS, MODE, runtimeReleaseAllowed, verifySignedAuthority } from "./authority-policy.mjs";
-import {readManualAdminCommandScope,scopeMatchesSource} from "./usG3ManualAdminCommandScope.mjs";
+import {readManualAdminCommandScope,scopeMatchesSource,manualOperatorBindingBytes} from "./usG3ManualAdminCommandScope.mjs";
 const problem=(reason,status=409)=>Object.assign(Error("US_ODOO_G3_MANUAL_"+reason),{code:"US_ODOO_G3_MANUAL_"+reason,status});
 const deny=(reason)=>{throw problem(reason);};
 const req=(x,r)=>{if(!x)deny(r);};
@@ -85,4 +85,13 @@ export async function verifyManualG3Evidence(raw,{purpose,requestId=null,headers
  return Object.freeze(roles.map(r=>Object.freeze({...r,
    ...((sourceRead||commandScope)&&r.proof.owner_type==="salon"?{businessContact:Object.freeze({phone:d.business_phone})}:{}),
    provenance:Object.freeze({...r.provenance,...attestation})})));
+}
+
+export function assertManualOperatorBinding({scope,raw,kid,signature,env=process.env}){
+ req((scope?.purpose==="approve"||scope?.purpose==="provision")&&
+   typeof signature==="string"&&/^[A-Za-z0-9_-]{86}$/.test(signature),"OPERATOR_BINDING");
+ const sig=Buffer.from(signature,"base64url");
+ const {key}=signedKey(env,kid);
+ req(sig.length===64&&sig.toString("base64url")===signature&&
+   verify(null,manualOperatorBindingBytes(scope,raw),key,sig),"OPERATOR_BINDING");
 }

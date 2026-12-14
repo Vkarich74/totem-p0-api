@@ -1,3 +1,4 @@
+import {createHash} from "node:crypto";
 // Explicit, single-action Bridge M admission. Default is HOLD.
 // Never derive this grant from the request body or the browser.
 const sameId=(a,b)=>typeof a==="number"?a===b:typeof a==="string"&&a===String(b);
@@ -39,4 +40,19 @@ export function identicalCommandScope(a,b){return !!a&&!!b&&keys.every(k=>a[k]==
 export function eligibleManualCommand(row,purpose){
  return purpose==="provision"?row?.status==="approved"&&row.created_owner_id==null&&row.created_auth_user_id==null:
  (purpose==="approve"||purpose==="reject")&&row?.status==="validated"&&row.created_owner_id==null&&row.created_auth_user_id==null;
+}
+
+export function readManualOperatorScope({purpose,requestId,env=process.env,now=Date.now()}={}){
+ if(purpose!=="approve"&&purpose!=="provision")return null;
+ let hint;
+ try{const raw=env.TOTEM_US_ODOO_M_COMMAND_SCOPE;if(typeof raw!=="string"||raw.length>1024)return null;hint=JSON.parse(raw);}catch{return null;}
+ return readManualAdminCommandScope({purpose,requestId,env,now,
+    admin:{role:"admin",user_id:hint?.adminId,session_id:hint?.sessionId}});
+}
+// This detached binding leaves canonical V2 evidence unchanged. It is never
+// available to the browser and cannot authorize a mutation or another scope.
+export function manualOperatorBindingBytes(scope,raw){
+ if(!scope||!Buffer.isBuffer(raw)||!raw.length||raw.length>262144)throw Error("M_BINDING_INVALID");
+ return Buffer.from("TOTEM-US-M-PREPARE-V1\0"+JSON.stringify(keys.map(k=>scope[k]))+"\0"+
+  createHash("sha256").update(raw).digest("hex"),"utf8");
 }
