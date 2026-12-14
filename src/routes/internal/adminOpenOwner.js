@@ -1,3 +1,5 @@
+import {readManualAdminCommandScope,scopeMatchesRequest,eligibleManualCommand,manualPurposes} from "../../services/provision/usG3ManualAdminCommandScope.mjs";
+import {createManualCommandHandoff} from "../../services/provision/usG3ManualAdminCommandHandoff.mjs";
 import { MODE } from "../../services/provision/authority-policy.mjs";
 import {readUsOwnerQueueStats,readUsOwnerQueuePage,ownerQueueScope} from "../../services/provision/ownerOpeningQueueRead.js";
 import {usManualReleaseHold,inspectUsManualActivationWelcome} from "../../services/provision/usManualActivationWelcome.js";
@@ -1419,6 +1421,12 @@ export async function createVerifiedUsIntakeRequest(db,verified,proof){
   const stored={...precheck,source:"odoo_us_approved_profile_v1",
     odoo_request_id:proof.source_request_id,odoo_lead_id:String(verified.provenance.odoo_lead_id),
     odoo_source_proof:verified.provenance};
+  if(firstIntake&&proof.owner_type==="salon"){
+    const business=verified.businessContact?.phone;
+    if(typeof business!=="string"||!/^\+1[2-9]\d{2}[2-9]\d{6}$/.test(business))
+      throw Object.assign(new Error("US_ODOO_INTAKE_BUSINESS_CONTACT_REQUIRED"),{code:"US_ODOO_INTAKE_BUSINESS_CONTACT_REQUIRED",status:409});
+    stored.odoo_business_contact={phone:business};
+  }
   return createIntakeValidatedRequest(db,precheck,stored,
     {id:null,email:"",actor:"system:us_odoo_intake"},verified.provenance,true);
 }
@@ -1487,6 +1495,105 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
   if(internalReadRateLimit){
     r.use(internalReadRateLimit);
   }
+
+  const handoff=createManualCommandHandoff();
+  const admitted=Symbol("manual-command-M");
+  const base="/requests/:id/manual-command";
+  const grant=(req,purpose,id)=>readManualAdminCommandScope({purpose,requestId:id,admin:req.admin});
+  function manualTarget(req){
+    const raw=req.params?.id;
+    if(typeof raw!=="string"||!/^[1-9][0-9]{0,15}$/.test(raw)||req.query?.market!=="US"||
+       Object.keys(req.query).length!==1||!Number.isSafeInteger(Number(raw)))return 0;
+    return Number(raw);
+  }
+  const priorClaim=async(db,id,purpose)=>(await db.query(
+    "SELECT 1 FROM public.audit_events WHERE event_type='owner_opening.m_command_claimed' AND data->>'request_id'=$1 AND data->>'purpose'=$2 LIMIT 1",
+    [String(id),purpose])).rows.length>0;
+  async function readManualTarget(db,id,lock=false){
+    const s=ownerQueueScope({market:"US"});
+    return (await db.query("SELECT * FROM public.owner_opening_requests WHERE "+s.conditions.join(" AND ")+" AND id=$2"+(lock?" FOR UPDATE":""),[...s.values,id])).rows[0];
+  }
+  const code=(s,error)=>Object.assign(Error(error),{status:s,code:error});
+  const reply=(res,status,error)=>res.status(status).json({ok:false,error});
+  async function claimManualCommand(id,purpose,req){
+    const db=await pool.connect();
+    try{
+      await db.query("BEGIN");
+      // Serialize claims for the same request with its existing row lock.
+      const row=await readManualTarget(db,id,true),s=grant(req,purpose,id);
+      if(!scopeMatchesRequest(s,row)||!eligibleManualCommand(row,purpose))throw code(409,"MANUAL_COMMAND_NOT_ADMITTED");
+      await requireActiveAdminMarket(db,"US");
+      if(await priorClaim(db,id,purpose))throw code(409,"MANUAL_COMMAND_READBACK_REQUIRED");
+      const actor=getAdminActor(req);
+      if(!actor.id)throw code(403,"FORBIDDEN");
+      const event=await writeOwnerOpeningAuditEvent(db,{request:row,eventType:"owner_opening.m_command_claimed",admin:actor,data:{purpose}});
+      if(!event?.id||!await priorClaim(db,id,purpose))throw code(409,"MANUAL_COMMAND_CLAIM_UNAVAILABLE");
+      await db.query("COMMIT");
+    }catch(e){try{await db.query("ROLLBACK");}catch{}throw e;}finally{db.release();}
+  }
+  r.get(base,async(req,res)=>{
+    res.set("Cache-Control","no-store");
+    const id=manualTarget(req);
+    if(!id)return reply(res,400,"MANUAL_COMMAND_INVALID");
+    try{
+      const row=await readManualTarget(pool,id);
+      if(!row)return reply(res,404,"OWNER_OPENING_REQUEST_NOT_FOUND");
+      const commands={};
+      for(const purpose of manualPurposes){
+        const s=grant(req,purpose,id);
+        const result=await priorClaim(pool,id,purpose)?"READBACK_ONLY":
+          !eligibleManualCommand(row,purpose)?"STATE_NOT_ELIGIBLE":
+          !scopeMatchesRequest(s,row)?"NOT_ADMITTED":
+          purpose!=="reject"&&!handoff.ready(s)?"WAIT_OPERATOR":"READY";
+        commands[purpose]={ready:result==="READY",reason:result};
+      }
+      return res.json({ok:true,contract:"owner_manual_m_v1",request_id:String(id),commands});
+    }catch{return reply(res,503,"MANUAL_COMMAND_STATUS_UNAVAILABLE");}
+  });
+  r.post(base+"/prepare",async(req,res)=>{
+    res.set("Cache-Control","no-store");
+    const id=manualTarget(req),purpose=req.body?.evidence?.purpose,s=grant(req,purpose,id);
+    if(!s||purpose==="reject"||!Buffer.isBuffer(req.usG3RawBody))return reply(res,403,"MANUAL_COMMAND_NOT_ADMITTED");
+    try{
+      const row=await readManualTarget(pool,id);
+      if(!scopeMatchesRequest(s,row)||!eligibleManualCommand(row,purpose))return reply(res,409,"MANUAL_COMMAND_NOT_ADMITTED");
+      await requireActiveAdminMarket(pool,"US");
+      if(await priorClaim(pool,id,purpose))return reply(res,409,"MANUAL_COMMAND_READBACK_REQUIRED");
+      const checked=await prepareManualG3RequestReceipt(pool,id,{raw:req.usG3RawBody,purpose,admin:req.admin,allowCommandScope:true});
+      if(!checked?.commandScope||!handoff.stage(s,req.usG3RawBody,checked))return reply(res,409,"MANUAL_COMMAND_NOT_READY");
+      return res.status(202).json({ok:true,request_id:String(id),purpose,state:"WAIT_HUMAN"});
+    }catch(e){return reply(res,e?.statusCode||e?.status||409,"MANUAL_COMMAND_EVIDENCE_UNAVAILABLE");}
+  });
+  r.post(base+"/:purpose",async(req,res)=>{
+    res.set("Cache-Control","no-store");
+    const id=manualTarget(req),purpose=req.params.purpose,s=grant(req,purpose,id),body=req.body;
+    if(!s)return reply(res,403,"MANUAL_COMMAND_NOT_ADMITTED");
+    if(!body||typeof body!=="object"||Array.isArray(body))return reply(res,400,"MANUAL_COMMAND_INVALID");
+    if(purpose==="reject"){
+      const reason=typeof body.reason==="string"?body.reason.trim():"";
+      if(Object.keys(body).length!==1||reason.length<3||reason.length>500||/[\x00-\x1f\x7f]/.test(reason))
+        return reply(res,400,"OWNER_OPENING_REJECTION_INVALID");
+    }else if(Object.keys(body).length!==0)return reply(res,400,"MANUAL_COMMAND_INVALID");
+    const raw=purpose==="reject"?null:handoff.take(s);
+    if(purpose!=="reject"&&!raw)return reply(res,409,"MANUAL_COMMAND_NOT_READY");
+    try{
+      if(raw){
+        // Validate before claiming. Revalidation also runs inside the existing canonical action.
+        await prepareManualG3RequestReceipt(pool,id,{raw,purpose,admin:req.admin,allowCommandScope:true});
+      }
+      await claimManualCommand(id,purpose,req);
+      req[admitted]=true;
+      if(raw){req.body=JSON.parse(raw.toString("utf8"));req.usG3RawBody=raw;}
+      // Return only an acknowledgement; Browser always proves the state via GET.
+      const sink={code:200,status(n){this.code=n;return this;},json(){return this;}};
+      if(purpose==="approve")await doApprove(req,sink);
+      else if(purpose==="provision")await doProvision(req,sink);
+      else await doReject(req,sink);
+      if(sink.code!==200)return reply(res,409,"MANUAL_COMMAND_READBACK_REQUIRED");
+      return res.status(202).json({ok:true,request_id:String(id),purpose,state:"READBACK_REQUIRED"});
+    }catch(e){return reply(res,e?.statusCode||e?.status||500,e?.code==="MANUAL_COMMAND_NOT_ADMITTED"?"MANUAL_COMMAND_NOT_ADMITTED":"MANUAL_COMMAND_READBACK_REQUIRED");}
+    finally{if(raw)raw.fill(0);}
+  });
 
   r.get("/stats", async (req,res)=>{
     const dispatch=ownerQueueMarketDispatch(req);
@@ -2162,7 +2269,7 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
   });
 
 
-  r.post("/requests/:id/approve", async (req,res)=>{
+  const doApprove=async (req,res)=>{
     const requestId = normalizeRequestId(req.params?.id);
 
     if(!requestId){
@@ -2174,7 +2281,7 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
 
     let masterReceipt,manualReceipt;
     try{
-      if(hasManualG3Envelope(req.body))manualReceipt=await prepareManualG3RequestReceipt(pool,requestId,{raw:req.usG3RawBody,purpose:"approve",admin:req.admin});
+      if(hasManualG3Envelope(req.body))manualReceipt=await prepareManualG3RequestReceipt(pool,requestId,{raw:req.usG3RawBody,purpose:"approve",admin:req.admin,allowCommandScope:req[admitted]===true});
       masterReceipt=await prepareUsImportedMasterReceipt(pool,requestId,{manualReceipt,purpose:"approve",admin:req.admin});
     }
     catch(err){return res.status(resolveProvisionStatus(err)).json({ok:false,error:err.code||"US_MASTER_SOURCE_UNAVAILABLE"});}
@@ -2208,7 +2315,10 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
 
       // KZ stays inactive and legacy US opening cannot bypass stage-C readiness.
       try {
-        assertAdminOpeningMarketPolicy(current);
+        if(manualReceipt?.commandScope){
+          assertManualG3RequestReceipt(current,manualReceipt,{purpose:"approve",admin:req.admin});
+          await requireActiveAdminMarket(db,"US");
+        }else assertAdminOpeningMarketPolicy(current);
       } catch (policyError) {
         await db.query("ROLLBACK");
         return res.status(policyError.statusCode).json({ ok: false, error: policyError.code });
@@ -2278,9 +2388,64 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
     }finally{
       db.release();
     }
-  });
+  };
+  r.post("/requests/:id/approve",doApprove);
 
-  r.post("/requests/:id/provision", async (req,res)=>{
+  // USA-only pre-provision rejection; no Odoo, billing, mail, or owner calls.
+  const doReject=async (req,res)=>{
+    const rawId=req.params?.id;
+    const requestId=typeof rawId==="string"&&/^[1-9][0-9]{0,15}$/.test(rawId)?Number(rawId):0;
+    const body=req.body;
+    const reason=typeof body?.reason==="string"?body.reason.trim():"";
+    const admin=getAdminActor(req);
+    if(req[admitted]!==true||req.admin?.role!=="admin"||!req.admin?.session_id||!admin.id)
+      return res.status(403).json({ok:false,error:"FORBIDDEN"});
+    if(!Number.isSafeInteger(requestId)||!requestId||req.query?.market!=="US"||
+       Object.keys(req.query).length!==1||!body||Object.keys(body).length!==1||
+       reason.length<3||reason.length>500||/[\x00-\x1f\x7f]/.test(reason))
+      return res.status(400).json({ok:false,error:"OWNER_OPENING_REJECTION_INVALID"});
+    let db;
+    try{
+      db=await pool.connect();
+      await db.query("BEGIN");
+      const scope=ownerQueueScope({market:"US"});
+      const current=(await db.query(
+        "SELECT * FROM public.owner_opening_requests WHERE "+scope.conditions.join(" AND ")+" AND id=$2 FOR UPDATE",
+        [...scope.values,requestId])).rows[0];
+      const abort=async(status,error)=>{
+        await db.query("ROLLBACK");
+        return res.status(status).json({ok:false,error});
+      };
+      if(!current||String(current.id)!==rawId||
+         [current.market_code,current.precheck_result_json?.market_code,current.precheck_result_json?.normalized?.market_code]
+           .some(code=>code!=null&&code!==""&&String(code).trim().toUpperCase()!=="US"))
+        return await abort(404,"OWNER_OPENING_REQUEST_NOT_FOUND");
+      const commandScope=readManualAdminCommandScope({purpose:"reject",requestId,admin:req.admin});
+      if(!scopeMatchesRequest(commandScope,current)){
+        assertAdminOpeningMarketPolicy(current);
+        assertUsOdooDispatchHold(current);
+      }
+      await requireActiveAdminMarket(db,"US");
+      if(current.status==="rejected")return await abort(409,"OWNER_OPENING_ALREADY_REJECTED");
+      if(current.status!=="validated"||current.created_owner_id!=null||
+         current.created_auth_user_id!=null||current.provisioned_at||current.activated_at)
+        return await abort(409,"OWNER_OPENING_REQUEST_STATUS_INVALID");
+      const request=(await db.query(
+        "UPDATE public.owner_opening_requests SET status='rejected',rejected_at=NOW(),updated_at=NOW() WHERE id=$1 AND status='validated' RETURNING *",
+        [requestId])).rows[0];
+      if(!request||String(request.id)!==rawId||request.status!=="rejected")
+        throw Error("OWNER_OPENING_REJECTION_READBACK_FAILED");
+      const audit=await writeOwnerOpeningAuditEvent(db,{request,eventType:"owner_opening.rejected",admin,data:{reason}});
+      if(!audit?.id)throw Error("OWNER_OPENING_REJECTION_AUDIT_REQUIRED");
+      await db.query("COMMIT");
+      return res.status(200).json({ok:true,request_id:rawId,status:"rejected",audit_event_id:String(audit.id)});
+    }catch(err){
+      if(db)try{await db.query("ROLLBACK");}catch{}
+      return res.status(err?.statusCode||err?.status||500).json({ok:false,error:err?.statusCode||err?.status?err.code:"OWNER_OPENING_REJECTION_UNKNOWN"});
+    }finally{db?.release();}
+  };
+
+  const doProvision=async (req,res)=>{
     const requestId = normalizeRequestId(req.params?.id);
 
     if(!requestId){
@@ -2293,7 +2458,7 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
     const recovering=req.body?.recovery_decision==="return_to_validated";
     let masterReceipt,manualReceipt;
     try{
-      if(hasManualG3Envelope(req.body))manualReceipt=await prepareManualG3RequestReceipt(pool,requestId,{raw:req.usG3RawBody,purpose:"provision",admin:req.admin});
+      if(hasManualG3Envelope(req.body))manualReceipt=await prepareManualG3RequestReceipt(pool,requestId,{raw:req.usG3RawBody,purpose:"provision",admin:req.admin,allowCommandScope:req[admitted]===true});
       if(!recovering)masterReceipt=await prepareUsImportedMasterReceipt(pool,requestId,{manualReceipt,purpose:"provision",admin:req.admin});
     }
     catch(err){return res.status(resolveProvisionStatus(err)).json({ok:false,error:err.code||"US_MASTER_SOURCE_UNAVAILABLE"});}
@@ -2327,7 +2492,10 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
 
       // KZ stays inactive and legacy US opening cannot bypass stage-C readiness.
       try {
-        assertAdminOpeningMarketPolicy(request);
+        if(manualReceipt?.commandScope){
+          assertManualG3RequestReceipt(request,manualReceipt,{purpose:"provision",admin:req.admin});
+          await requireActiveAdminMarket(markDb,"US");
+        }else assertAdminOpeningMarketPolicy(request);
       } catch (policyError) {
         await markDb.query("ROLLBACK");
         return res.status(policyError.statusCode).json({ ok: false, error: policyError.code });
@@ -2704,7 +2872,8 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
         error: code,
       });
     }
-  });
+  };
+  r.post("/requests/:id/provision",doProvision);
 
   // Only a real provisioned US salon can receive an Admin-verified primary
   // branch. No new owner identity, parallel location table or implicit access.

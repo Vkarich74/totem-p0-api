@@ -111,7 +111,7 @@ const approvedAt=v=>{
  if(iso.slice(0,19).replace("T"," ")!==v)fail("APPROVAL_TIME");
  return iso.slice(0,19)+"Z";
 };
-export function canonicalG3Projection(p,{reviewerIds,now=Date.now(),env=process.env}={}){
+export function canonicalG3Projection(p,{reviewerIds,now=Date.now(),env=process.env,distinctContact=false}={}){
  if(!p||!id(p.id)||p.active!==true||relation(p.company_id)!==4||relation(p.website_id)!==5||
  p.x_totem_us_profile_status!=="approved"||p.x_totem_us_approval_revision!=="1")fail("SOURCE_SCOPE");
  const reviewer=relation(p.x_totem_us_approved_by_id);
@@ -142,7 +142,7 @@ export function canonicalG3Projection(p,{reviewerIds,now=Date.now(),env=process.
   if(d.target_salon_partner_id!==null||d.target_salon_slug!==null||!d.business_name||!d.business_street||!d.business_city||
     !id(d.business_state_id)||!/^[A-Z]{2}$/.test(d.business_state_code??"")||!/^\d{5}(?:-\d{4})?$/.test(d.business_zip??"")||
     !slugOK(d.business_slug)||d.business_slug===d.master_slug||!phoneOK(d.business_phone)||
-    d.business_phone!==d.identity_phone)fail("BUSINESS");
+    (!distinctContact && d.business_phone!==d.identity_phone))fail("BUSINESS");
  }
  return Object.freeze(d);
 }
@@ -304,6 +304,12 @@ export async function registerApprovedUsOdooSalon({pool,body,raw,headers,query,
 // This purpose is distinct from intake and has no creation callback or fallback.
 function assertSameG3CommittedSource(existing,v){
  const saved=existing?.precheck_result_json?.odoo_source_proof;
+ const contact=existing?.precheck_result_json?.odoo_business_contact;
+ const expectedContact=v?.businessContact;
+ if(expectedContact && (contact?
+    (typeof contact!=="object"||Array.isArray(contact)||Object.keys(contact).length!==1||contact.phone!==expectedContact.phone):
+    expectedContact.phone!==v.intake.phone))
+  throw problem("US_ODOO_EXISTING_SOURCE_REVIEW_REQUIRED");
  if(!saved||!v?.provenance||
     (saved.authority_mode??null)!==(v.provenance.authority_mode??null)||(saved.authority_kid??null)!==(v.provenance.authority_kid??null)||saved.odoo_lead_id!==v.provenance.odoo_lead_id||saved.source_request_id!==v.proof.source_request_id||
     (saved.entry_mode??"salon")!==v.provenance.entry_mode||(saved.role_set??"salon")!==v.provenance.role_set||

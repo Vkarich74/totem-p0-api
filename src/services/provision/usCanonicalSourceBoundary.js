@@ -25,7 +25,10 @@ export async function findScopedCanonicalSources(db,{role,slug,email=null,phone=
 export async function assertCanonicalUsSalonCreate(db,input,{receipt=null,admin=null,externalTransaction=false,env=process.env}={}){
  const rows=await findScopedCanonicalSources(db,{role:"salon",slug:input.salon_slug,email:input.email,phone:input.phone,requestId:receipt?.requestId??null});
  if(!rows.length){if(receipt)throw err("US_ODOO_CANONICAL_SOURCE_MISSING");return false;}
- for(const r of rows)assertUsOdooDispatchHold(r,env);
+ for(const r of rows){
+  if(receipt?.commandScope)assertManualG3RequestReceipt(r,receipt,{purpose:"provision",admin,env,canonicalProvision:true});
+  else assertUsOdooDispatchHold(r,env);
+ }
  if(rows.length!==1||!externalTransaction||!receipt||input.market_code!=="US")throw err("US_ODOO_SALON_SOURCE_REQUIRED");
  const r=rows[0];
  if(!assertManualG3RequestReceipt(r,receipt,{purpose:"provision",admin,env,canonicalProvision:true})||
@@ -41,7 +44,8 @@ export async function assertCanonicalUsSalonCreate(db,input,{receipt=null,admin=
 }
 export async function assertCanonicalUsProvisionResult(db,r,{ownerId,authUserId,masterReceipt=null,manualReceipt=null,admin=null,env=process.env}={}){
  if(!isScopedUsOdooRequest(r))return;
- assertUsOdooDispatchHold(r,env);
+ if(manualReceipt?.commandScope)assertManualG3RequestReceipt(r,manualReceipt,{purpose:"provision",admin,env,canonicalProvision:true});
+ else assertUsOdooDispatchHold(r,env);
  if(r.status!=="provisioning"||!same(ownerId,ownerId)||!same(authUserId,authUserId))
   throw err("US_ODOO_CANONICAL_RESULT_INVALID");
  if(r.owner_type==="salon"){

@@ -4,6 +4,7 @@ import {canonicalBytes,parseCanonical,signingBytes,unsignedBody,exact,same,isId,
 import {canonicalG3Projection,hashG3Projection,checkLead,checkPartner,checkProjectionLead,buildVerifiedG3Roles,usOdooIntakeEnabled,assertUsOdooIntakeHeader,firstManualG3IntakeScope,firstManualG3IntakeMatches} from "./usApprovedOdooSalonIntake.js";
 import {LEAD_FIELDS,PROFILE_FIELDS} from "../billing/usOdooReadOnlyClient.js";
 import { IDS, MODE, runtimeReleaseAllowed, verifySignedAuthority } from "./authority-policy.mjs";
+import {readManualAdminCommandScope,scopeMatchesSource} from "./usG3ManualAdminCommandScope.mjs";
 const problem=(reason,status=409)=>Object.assign(Error("US_ODOO_G3_MANUAL_"+reason),{code:"US_ODOO_G3_MANUAL_"+reason,status});
 const deny=(reason)=>{throw problem(reason);};
 const req=(x,r)=>{if(!x)deny(r);};
@@ -29,10 +30,11 @@ export function manualG3EvidenceEnabled(env=process.env){
 }
 // This module does not register routes or perform writes. Downstream callers MUST check
 // authenticated admin session and lock/bind the current request before consuming roles.
-export async function verifyManualG3Evidence(raw,{purpose,requestId=null,headers,query,env=process.env,now=()=>Date.now(),readVerifiedTargetGeo}={}){
+export async function verifyManualG3Evidence(raw,{purpose,requestId=null,headers,query,admin,allowCommandScope=false,env=process.env,now=()=>Date.now(),readVerifiedTargetGeo}={}){
  const sourceRead=["intake","reconcile"].includes(purpose);
  const scope=sourceRead?firstManualG3IntakeScope(env):null;
- if(sourceRead?!scope:!manualG3EvidenceEnabled(env))throw problem("RELEASE_HOLD");
+ const commandScope=sourceRead||!allowCommandScope?null:readManualAdminCommandScope({purpose,requestId,admin,env,now:now()});
+ if(sourceRead?!scope:(!commandScope&&!manualG3EvidenceEnabled(env)))throw problem("RELEASE_HOLD");
  if(sourceRead)assertUsOdooIntakeHeader(headers,query,env);
  req(["intake","reconcile","approve","provision","activate","welcome"].includes(purpose),"PURPOSE");
  const b=parseCanonical(raw),u=unsignedBody(b),e=exact(b.evidence,EVIDENCE_KEYS);
@@ -52,7 +54,7 @@ export async function verifyManualG3Evidence(raw,{purpose,requestId=null,headers
  req(pid&&p.id===pid&&oneLead(e.partner_leads,l)&&oneLead(e.lead_repeat,l)&&same(exact(e.partner_repeat,PROFILE_FIELDS),p),"REPEAT");
  checkLead(l,b._id,pid);checkPartner(p,pid,l);
  // Dedicated producer attests the actual Reader/Writer and the scoped Reviewer.
- const d=canonicalG3Projection(p,{reviewerIds:[IDS.reviewer],now:a,env}),h=hashG3Projection(d);
+ const d=canonicalG3Projection(p,{reviewerIds:[IDS.reviewer],now:a,env,distinctContact:sourceRead||Boolean(commandScope)}),h=hashG3Projection(d);
  req(d.approved_by_id===IDS.reviewer,"APPROVER");
  if(sourceRead)req(d.partner_id===scope.partnerId&&b._id===scope.leadId&&h===scope.sourceHash,"FIRST_SOURCE_HASH");
  const w=exact(e.witness,W),wr=exact(e.witness_repeat,W);
@@ -62,7 +64,7 @@ export async function verifyManualG3Evidence(raw,{purpose,requestId=null,headers
   req(e.state===null&&e.state_repeat===null,"BRANCH");
   target=exact(e.target,PROFILE_FIELDS);
   req(same(target,exact(e.target_repeat,PROFILE_FIELDS))&&target.id===d.target_salon_partner_id&&target.x_totem_us_account_kind==="salon"&&target.x_totem_us_business_slug===d.target_salon_slug,"TARGET");
-  const td=canonicalG3Projection(target,{reviewerIds:[IDS.reviewer],now:a,env});
+  const td=canonicalG3Projection(target,{reviewerIds:[IDS.reviewer],now:a,env,distinctContact:sourceRead});
   req(td.approved_by_id===IDS.reviewer,"APPROVER");
   targetSeal={revision:td.revision,hash:hashG3Projection(td)};
   req(typeof readVerifiedTargetGeo==="function","TARGET_GEO");
@@ -78,6 +80,9 @@ export async function verifyManualG3Evidence(raw,{purpose,requestId=null,headers
  req(Number.isFinite(stamp(l.write_date))&&Number.isFinite(stamp(p.write_date)),"TIME");
  const done=now();req(isId(done)&&done>=t&&done-z<=15000&&done-t<=15000,"FRESHNESS");
  const roles=buildVerifiedG3Roles({leadId:b._id,partner:pid,lead:l,p,d,h,target,targetSeal,geo});
+ if(commandScope)req(roles.length===1&&roles[0].proof.owner_type==="salon"&&scopeMatchesSource(commandScope,roles[0].provenance),"COMMAND_SCOPE");
  const attestation=Object.freeze({authority_mode:MODE,authority_kid:b.kid,evidence_digest:createHash("sha256").update(canonicalBytes(b)).digest("hex"),observed_start_ms:a,observed_end_ms:z,purpose,request_id:requestId});
- return Object.freeze(roles.map(r=>Object.freeze({...r,provenance:Object.freeze({...r.provenance,...attestation})})));
+ return Object.freeze(roles.map(r=>Object.freeze({...r,
+   ...((sourceRead||commandScope)&&r.proof.owner_type==="salon"?{businessContact:Object.freeze({phone:d.business_phone})}:{}),
+   provenance:Object.freeze({...r.provenance,...attestation})})));
 }

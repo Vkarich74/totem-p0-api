@@ -5,6 +5,7 @@ import {createG3TargetGeoReader,usOdooIntakeEnabled} from "./usApprovedOdooSalon
 import {sameG3Seal} from "./usOdooG3SealProof.js";
 import {US_COUNTRY_PACK} from "../../market-context/country-packs/US.js";
 import { MODE } from "./authority-policy.mjs";
+import {readManualAdminCommandScope,scopeMatchesRequest,identicalCommandScope} from "./usG3ManualAdminCommandScope.mjs";
 const LEGACY_MODE="owner_admin_attested_readback_v2";
 const receipts=new WeakSet();
 const fail=()=>{throw Object.assign(Error("US_ODOO_G3_MANUAL_REQUEST_PROOF_REQUIRED"),{code:"US_ODOO_G3_MANUAL_REQUEST_PROOF_REQUIRED",status:409});};
@@ -31,6 +32,10 @@ export const hasManualG3Envelope=b=>Boolean(b&&typeof b==="object"&&
 const keys=["source","odoo_lead_id","source_partner_id","source_request_id","source_stage_id","source_marker","entry_mode","role_set","target_salon_partner_id","target_salon_slug","target_source_revision","target_source_hash","authority_mode","authority_kid"];
 function compare(r,v){
  const p=proof(r),a=v?.provenance,i=v?.intake;
+ const contact=r?.precheck_result_json?.odoo_business_contact;
+ if(v?.businessContact&&(contact?
+    (typeof contact!=="object"||Array.isArray(contact)||Object.keys(contact).length!==1||contact.phone!==v.businessContact.phone):
+    v.businessContact.phone!==i?.phone))fail();
  const n=r?.precheck_result_json?.normalized;
  if(!p||!a||!i||!n||p.authority_mode!==MODE||a.authority_mode!==MODE||
  r.source_namespace!=="odoo_online"||id(r.source_company_id)!==4||id(r.source_website_id)!==5||
@@ -51,21 +56,24 @@ function eligibleStatus(purpose,status,canonicalProvision=false){
  if(purpose==="welcome")return !canonicalProvision&&status==="email_ready";
  return false;
 }
-export async function prepareManualG3RequestReceipt(db,requestId,{raw,purpose,admin,env=process.env}={}){
- if(!manualG3EvidenceEnabled(env)||!id(requestId)||!id(admin?.user_id)||admin?.role!=="admin"||!admin?.session_id)fail();
- const roles=await verifyManualG3Evidence(raw,{purpose,requestId,env,readVerifiedTargetGeo:createG3TargetGeoReader(db)});
+export async function prepareManualG3RequestReceipt(db,requestId,{raw,purpose,admin,allowCommandScope=false,env=process.env}={}){
+ const commandScope=allowCommandScope?readManualAdminCommandScope({purpose,requestId,admin,env}):null;
+ if((!commandScope&&!manualG3EvidenceEnabled(env))||!id(requestId)||!id(admin?.user_id)||admin?.role!=="admin"||!admin?.session_id)fail();
+ const roles=await verifyManualG3Evidence(raw,{purpose,requestId,admin,allowCommandScope,env,readVerifiedTargetGeo:createG3TargetGeoReader(db)});
  const r=(await db.query("SELECT * FROM public.owner_opening_requests WHERE id=$1",[requestId])).rows[0];
- if(!isManualG3Request(r)||!eligibleStatus(purpose,r.status))fail();
+ if(!r||!isManualG3Request(r)||!eligibleStatus(purpose,r.status)||(commandScope&&!scopeMatchesRequest(commandScope,r)))fail();
  const v=roles.find(x=>x.proof.owner_type===r.owner_type);compare(r,v);
  if(["activate","welcome"].includes(purpose)&&(v.provenance.purpose!==purpose||Number(v.provenance.request_id)!==Number(requestId)))fail();
- const receipt=Object.freeze({requestId,adminId:id(admin.user_id),sessionId:String(admin.session_id),purpose,verified:v,at:Date.now()});
+ const receipt=Object.freeze({requestId,adminId:id(admin.user_id),sessionId:String(admin.session_id),purpose,verified:v,commandScope,at:Date.now()});
  receipts.add(receipt);return receipt;
 }
 export function assertManualG3RequestReceipt(r,receipt,{purpose,admin,env=process.env,canonicalProvision=false}={}){
- assertUsOdooDispatchHold(r,env);
+ const currentScope=receipt?.commandScope?readManualAdminCommandScope({purpose,requestId:id(r?.id),admin,env}):null;
+ const scoped=!!receipt&&receipts.has(receipt)&&identicalCommandScope(currentScope,receipt.commandScope)&&scopeMatchesRequest(currentScope,r);
+ if(!scoped)assertUsOdooDispatchHold(r,env);
  if(!isManualG3Request(r)){if(receipt)fail();return false;}
  const now=Date.now();
- if(!manualG3EvidenceEnabled(env)||!receipt||!receipts.has(receipt)||receipt.requestId!==id(r.id)||
+ if((receipt?.commandScope?!scoped:!manualG3EvidenceEnabled(env))||!receipt||!receipts.has(receipt)||receipt.requestId!==id(r.id)||
  receipt.adminId!==id(admin?.user_id)||receipt.sessionId!==String(admin?.session_id??"")||admin?.role!=="admin"||
  receipt.purpose!==purpose||now<receipt.at||now-receipt.at>15000||
  now-receipt.verified.provenance.observed_end_ms>15000||
