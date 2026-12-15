@@ -1,6 +1,6 @@
 // G3 V2: verify dedicated-producer attestation. Native Writer evidence is verified before signing.
 import {createPublicKey,verify,createHash} from "node:crypto";
-import {canonicalBytes,parseCanonical,signingBytes,unsignedBody,exact,same,isId,parseEvidence,evidenceVersion,VERSION} from "./usG3ManualEvidenceWire.js";
+import {canonicalBytes,parseCanonical,signingBytes,unsignedBody,exact,same,isId,EVIDENCE_KEYS,VERSION} from "./usG3ManualEvidenceWire.js";
 import {canonicalG3Projection,hashG3Projection,checkLead,checkPartner,checkProjectionLead,buildVerifiedG3Roles,usOdooIntakeEnabled,assertUsOdooIntakeHeader,firstManualG3IntakeScope,firstManualG3IntakeMatches} from "./usApprovedOdooSalonIntake.js";
 import {LEAD_FIELDS,PROFILE_FIELDS} from "../billing/usOdooReadOnlyClient.js";
 import { IDS, MODE, runtimeReleaseAllowed, verifySignedAuthority } from "./authority-policy.mjs";
@@ -37,9 +37,9 @@ export async function verifyManualG3Evidence(raw,{purpose,requestId=null,headers
  if(sourceRead?!scope:(!commandScope&&!manualG3EvidenceEnabled(env)))throw problem("RELEASE_HOLD");
  if(sourceRead)assertUsOdooIntakeHeader(headers,query,env);
  req(["intake","reconcile","approve","provision","activate","welcome"].includes(purpose),"PURPOSE");
- const b=parseCanonical(raw),u=unsignedBody(b),e=parseEvidence(b.evidence,b.evidence_version);
+ const b=parseCanonical(raw),u=unsignedBody(b),e=exact(b.evidence,EVIDENCE_KEYS);
  if(sourceRead)req(firstManualG3IntakeMatches(b,env,purpose),"FIRST_SOURCE_SCOPE");
- req(b._model==="crm.lead"&&b.market_code==="US"&&b.evidence_version===evidenceVersion(e)&&isId(b._id),"SCOPE");
+ req(b._model==="crm.lead"&&b.market_code==="US"&&b.evidence_version===VERSION&&isId(b._id),"SCOPE");
  req(typeof b.signature==="string"&&/^[A-Za-z0-9_-]{86}$/.test(b.signature),"SIGNATURE");
  const sig=Buffer.from(b.signature,"base64url");
  const {key,fingerprint,trust}=signedKey(env,b.kid);
@@ -54,7 +54,7 @@ export async function verifyManualG3Evidence(raw,{purpose,requestId=null,headers
  req(pid&&p.id===pid&&oneLead(e.partner_leads,l)&&oneLead(e.lead_repeat,l)&&same(exact(e.partner_repeat,PROFILE_FIELDS),p),"REPEAT");
  checkLead(l,b._id,pid);checkPartner(p,pid,l);
  // Dedicated producer attests the actual Reader/Writer and the scoped Reviewer.
- const d=canonicalG3Projection(p,{reviewerIds:[IDS.reviewer],now:a,env,distinctContact:sourceRead||Boolean(commandScope),successorEvidence:b.evidence_version===VERSION?null:e}),h=hashG3Projection(d);
+ const d=canonicalG3Projection(p,{reviewerIds:[IDS.reviewer],now:a,env,distinctContact:sourceRead||Boolean(commandScope)}),h=hashG3Projection(d);
  req(d.approved_by_id===IDS.reviewer,"APPROVER");
  if(sourceRead)req(d.partner_id===scope.partnerId&&b._id===scope.leadId&&h===scope.sourceHash,"FIRST_SOURCE_HASH");
  const w=exact(e.witness,W),wr=exact(e.witness_repeat,W);

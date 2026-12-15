@@ -1,4 +1,3 @@
-import {sourceRevisionAllowed} from "./usG3SuccessorPolicy.mjs";
 import {createHash} from "node:crypto";
 // Explicit, single-action Bridge M admission. Default is HOLD.
 // Never derive this grant from the request body or the browser.
@@ -21,7 +20,7 @@ export function readManualAdminCommandScope({purpose,requestId,admin,env=process
     ![s.requestId,s.adminId,s.leadId,s.partnerId,s.expiresAt].every(id)||
     s.requestId!==requestId||s.purpose!==purpose||!sameId(admin.user_id,s.adminId)||
     typeof s.sessionId!=="string"||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(s.sessionId)||
-    admin.session_id!==s.sessionId||!sourceRevisionAllowed(s.revision,s.partnerId,env)||!sha(s.sourceHash)||
+    admin.session_id!==s.sessionId||s.revision!=="1"||!sha(s.sourceHash)||
     s.expiresAt<=now||s.expiresAt-now>300000)return null;
  return Object.freeze(s);
 }
