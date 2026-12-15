@@ -1,5 +1,6 @@
 import {sourceRevisionAllowed} from "./usG3SuccessorPolicy.mjs";
 import {createHash} from "node:crypto";
+import {NATIVE_M_MODE,nativeMCommandInWindow,nativeMStoredRowInWindow} from "./authority-policy.mjs";
 // Explicit, single-action Bridge M admission. Default is HOLD.
 // Never derive this grant from the request body or the browser.
 const sameId=(a,b)=>typeof a==="number"?a===b:typeof a==="string"&&a===String(b);
@@ -7,7 +8,19 @@ const id=n=>Number.isSafeInteger(n)&&n>0;
 const sha=s=>typeof s==="string"&&/^[a-f0-9]{64}$/.test(s);
 export const manualPurposes=Object.freeze(["approve","provision","reject"]);
 const keys=["requestId","adminId","sessionId","purpose","leadId","partnerId","revision","sourceHash","expiresAt"];
-export function readManualAdminCommandScope({purpose,requestId,admin,env=process.env,now=Date.now()}={}){
+// The native scope is retained only by the existing verified handoff. It is
+// never a browser input, and always needs the real active admin session.
+export function readManualAdminCommandScope({purpose,requestId,admin,nativeScope,env=process.env,now=Date.now()}={}){
+ if(nativeScope!==undefined){
+  const n=nativeScope;
+  if(!nativeMCommandInWindow(n,env,now)||!n||Object.keys(n).length!==keys.length||!keys.every(k=>Object.hasOwn(n,k))||
+     !["approve","provision"].includes(purpose)||n.purpose!==purpose||n.requestId!==requestId||
+     ![n.requestId,n.adminId,n.leadId,n.partnerId,n.expiresAt,now].every(id)||admin?.role!=="admin"||
+     !sameId(admin.user_id,n.adminId)||n.sessionId!==admin.session_id||
+     typeof n.sessionId!=="string"||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(n.sessionId)||
+     !["1","2"].includes(n.revision)||!sha(n.sourceHash)||n.expiresAt<=now||n.expiresAt-now>15000)return null;
+  return Object.freeze({...n});
+ }
  if(!manualPurposes.includes(purpose)||!id(requestId)||!id(now)||admin?.role!=="admin"||
     env.TOTEM_US_ODOO_M_COMMAND_RELEASE!=="true"||
     env.TOTEM_US_ADMIN_MANUAL_ACTIVATION==="true"||env.TOTEM_US_ODOO_INTAKE_ENABLED==="true"||
@@ -32,6 +45,7 @@ export function scopeMatchesSource(s,p){
 }
 export function scopeMatchesRequest(s,row){
  const p=row?.precheck_result_json?.odoo_source_proof;
+ if(p?.authority_mode===NATIVE_M_MODE&&!nativeMStoredRowInWindow(s,row,p))return false;
  return !!s&&sameId(row?.id,s.requestId)&&row.owner_type==="salon"&&row.source_namespace==="odoo_online"&&
   sameId(row.source_company_id,4)&&sameId(row.source_website_id,5)&&
   sameId(row.source_partner_id,s.partnerId)&&row.precheck_result_json?.normalized?.market_code==="US"&&
@@ -43,7 +57,9 @@ export function eligibleManualCommand(row,purpose){
  (purpose==="approve"||purpose==="reject")&&row?.status==="validated"&&row.created_owner_id==null&&row.created_auth_user_id==null;
 }
 
-export function readManualOperatorScope({purpose,requestId,env=process.env,now=Date.now()}={}){
+export function readManualOperatorScope({purpose,requestId,nativeScope,env=process.env,now=Date.now()}={}){
+ if(nativeScope!==undefined)return readManualAdminCommandScope({purpose,requestId,nativeScope,env,now,
+     admin:{role:"admin",user_id:nativeScope?.adminId,session_id:nativeScope?.sessionId}});
  if(purpose!=="approve"&&purpose!=="provision")return null;
  let hint;
  try{const raw=env.TOTEM_US_ODOO_M_COMMAND_SCOPE;if(typeof raw!=="string"||raw.length>1024)return null;hint=JSON.parse(raw);}catch{return null;}

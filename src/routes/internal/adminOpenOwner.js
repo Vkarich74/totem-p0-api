@@ -1,6 +1,6 @@
 import {readManualAdminCommandScope,scopeMatchesRequest,eligibleManualCommand,manualPurposes,identicalCommandScope} from "../../services/provision/usG3ManualAdminCommandScope.mjs";
 import {createManualCommandHandoff} from "../../services/provision/usG3ManualAdminCommandHandoff.mjs";
-import { MODE } from "../../services/provision/authority-policy.mjs";
+import { MODE, NATIVE_M_MODE, isNativeMRuntime, nativeMProvenanceInWindow } from "../../services/provision/authority-policy.mjs";
 import {readUsOwnerQueueStats,readUsOwnerQueuePage,ownerQueueScope} from "../../services/provision/ownerOpeningQueueRead.js";
 import {usManualReleaseHold,inspectUsManualActivationWelcome} from "../../services/provision/usManualActivationWelcome.js";
 import {isUsAdminCommercialRoute,activateUsAdminRequest,assertUsAdminWelcomePreview,sendUsAdminWelcome,reconcileUsAdminWelcome} from "./usAdminCommercialRoutes.js";
@@ -1407,22 +1407,25 @@ export async function createVerifiedUsIntakeRequest(db,verified,proof){
      verified.proof.partner_id!==proof.source_partner_id||verified.proof.source_request_id!==proof.source_request_id)
     throw Object.assign(new Error("US_ODOO_SOURCE_SCOPE_INVALID"),{code:"US_ODOO_SOURCE_SCOPE_INVALID",status:409});
   const scope=firstManualG3IntakeScope(),p=verified.provenance;
-  const manual=p?.authority_mode===MODE||p?.authority_mode==="owner_admin_attested_readback_v2";
+  const native=Boolean(verified.intake.market_code==="US"&&nativeMProvenanceInWindow(p,proof,"intake"));
+  const manual=p?.authority_mode===MODE||p?.authority_mode===NATIVE_M_MODE||p?.authority_mode==="owner_admin_attested_readback_v2";
   const firstIntake=Boolean(p?.authority_mode===MODE&&scope&&verified.intake.market_code==="US"&&
     p.purpose==="intake"&&p.request_id===null&&p.odoo_lead_id===scope.leadId&&
     p.source_partner_id===scope.partnerId&&proof.source_partner_id===scope.partnerId&&
     p.source_revision===scope.revision&&p.source_hash===scope.sourceHash&&
     p.authority_kid===process.env.TOTEM_US_ODOO_G3_MANUAL_EVIDENCE_KID);
-  if(manual&&!firstIntake)
+  if(manual&&!firstIntake&&!native)
     throw Object.assign(new Error("US_ODOO_G3_FIRST_SOURCE_SCOPE_REQUIRED"),{code:"US_ODOO_G3_FIRST_SOURCE_SCOPE_REQUIRED",status:409});
   const precheck=await buildOpenOwnerPrecheck(db,verified.intake,{
-    [VERIFIED_US_FIRST_INTAKE]:firstIntake,
+    [VERIFIED_US_FIRST_INTAKE]:firstIntake||native,
     deferVerifiedUsMasterBinding:proof.owner_type==="master"&&["own_salon","existing_salon"].includes(verified.provenance.entry_mode)});
+  if(native&&!nativeMProvenanceInWindow(p,proof,"intake"))
+    throw Object.assign(new Error("US_ODOO_G3_MANUAL_ADDRESS_WINDOW_HOLD"),{code:"US_ODOO_G3_MANUAL_ADDRESS_WINDOW_HOLD",status:409});
   if(!precheck.valid)throw Object.assign(new Error("US_ODOO_INTAKE_PRECHECK_FAILED"),{code:"US_ODOO_INTAKE_PRECHECK_FAILED",status:409});
   const stored={...precheck,source:"odoo_us_approved_profile_v1",
     odoo_request_id:proof.source_request_id,odoo_lead_id:String(verified.provenance.odoo_lead_id),
     odoo_source_proof:verified.provenance};
-  if(firstIntake&&proof.owner_type==="salon"){
+  if((firstIntake||native)&&proof.owner_type==="salon"){
     const business=verified.businessContact?.phone;
     if(typeof business!=="string"||US_COUNTRY_PACK.normalizeBusinessPhone(business).phone!==business)
       throw Object.assign(new Error("US_ODOO_INTAKE_BUSINESS_CONTACT_REQUIRED"),{code:"US_ODOO_INTAKE_BUSINESS_CONTACT_REQUIRED",status:409});
@@ -1499,8 +1502,13 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
 
   const handoff=createManualCommandHandoff();
   const admitted=Symbol("manual-command-M");
+  const nativeAdmitted=Symbol("manual-command-M-native-scope");
   const base="/requests/:id/manual-command";
-  const grant=(req,purpose,id)=>readManualAdminCommandScope({purpose,requestId:id,admin:req.admin});
+  const grant=(req,purpose,id)=>{
+    const nativeScope=isNativeMRuntime()?(req[nativeAdmitted]??handoff.scopeFor(req.admin,purpose,id)??undefined):undefined;
+    if(nativeScope)return readManualAdminCommandScope({purpose,requestId:id,admin:req.admin,nativeScope});
+    return readManualAdminCommandScope({purpose,requestId:id,admin:req.admin});
+  };
   function manualTarget(req){
     const raw=req.params?.id;
     if(typeof raw!=="string"||!/^[1-9][0-9]{0,15}$/.test(raw)||req.query?.market!=="US"||
@@ -1551,20 +1559,54 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
       return res.json({ok:true,contract:"owner_manual_m_v1",request_id:String(id),commands});
     }catch{return reply(res,503,"MANUAL_COMMAND_STATUS_UNAVAILABLE");}
   });
+  async function readNativeDraft(row,receipt){
+    const p=row?.precheck_result_json?.odoo_source_proof;
+    const fact=receipt?.verified?.provenance;
+    if(!isNativeMRuntime()||!receipt?.native||row?.status!=="provisioned"||
+       row.owner_type!=="salon"||!row.provisioned_at||row.activated_at||
+       !p||p.authority_mode!==NATIVE_M_MODE||p.native_witness_id!==fact?.native_witness_id||p.source_revision!==fact.source_revision||p.source_hash!==fact.source_hash)
+      throw code(409,"MANUAL_COMMAND_READBACK_REQUIRED");
+    const db=await pool.connect();
+    try{
+      await db.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const id=Number(row.id);
+      const exact=await readManualTarget(db,id);
+      if(!exact||exact.status!=="provisioned"||exact.activated_at||
+         !scopeMatchesRequest(receipt.commandScope,exact)||
+         String(exact.created_owner_id)!==String(row.created_owner_id)||String(exact.created_auth_user_id)!==String(row.created_auth_user_id))
+        throw code(409,"MANUAL_COMMAND_READBACK_REQUIRED");
+      const found=(await db.query(
+        "SELECT s.id,s.slug,s.status,u.enabled,(SELECT count(*)::int FROM public.audit_events WHERE event_type='owner_opening.provisioned' AND data->>'request_id'=$3) AS audit FROM public.salons s JOIN public.auth_users u ON u.id=$2 WHERE s.id=$1",
+        [exact.created_owner_id,exact.created_auth_user_id,String(id)])).rows;
+      const x=found[0],url=exact.links_json?.cabinet_url??exact.provision_result_json?.cabinet_url;
+      if(found.length!==1||x.status!=="draft"||x.enabled!==false||x.audit!==1||typeof x.slug!=="string"||
+         !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(x.slug)||x.slug!==exact.slug_final||
+         url!=="https://app.totemv.com/#/salon/"+x.slug)throw code(409,"MANUAL_COMMAND_READBACK_REQUIRED");
+      return {source_key:exact.source_request_id,partner_id:fact.source_partner_id,lead_id:fact.odoo_lead_id,
+       witness_id:fact.native_witness_id,source_hash:fact.source_hash,revision:fact.source_revision,
+       request_id:id,cabinet_id:Number(x.id),status:"draft",login_enabled:false,url,observed_ms:Date.now()};
+    }finally{try{await db.query("ROLLBACK");}finally{db.release();}}
+  }
   r.post(base+"/prepare",async(req,res)=>{
     res.set("Cache-Control","no-store");
     const id=manualTarget(req),purpose=req.body?.evidence?.purpose;
     const ctx=req.manualMPrepare;
     const admin=ctx?.admin??req.admin;
-    const s=readManualAdminCommandScope({purpose,requestId:id,admin});
+    const s=readManualAdminCommandScope({purpose,requestId:id,admin,nativeScope:ctx?.native?ctx.scope:undefined});
     if(ctx&&!identicalCommandScope(ctx.scope,s))return reply(res,403,"MANUAL_COMMAND_NOT_ADMITTED");
     if(!s||purpose==="reject"||!Buffer.isBuffer(req.usG3RawBody))return reply(res,403,"MANUAL_COMMAND_NOT_ADMITTED");
     try{
       const row=await readManualTarget(pool,id);
-      if(!scopeMatchesRequest(s,row)||!eligibleManualCommand(row,purpose))return reply(res,409,"MANUAL_COMMAND_NOT_ADMITTED");
+      if(!scopeMatchesRequest(s,row))return reply(res,409,"MANUAL_COMMAND_NOT_ADMITTED");
       await requireActiveAdminMarket(pool,"US");
+      if(ctx?.native&&purpose==="provision"&&row?.status==="provisioned"){
+        const read=await prepareManualG3RequestReceipt(pool,id,{raw:req.usG3RawBody,purpose,admin,allowCommandScope:true,nativeScope:s});
+        const draft=await readNativeDraft(row,read);
+        return res.json({ok:true,request_id:String(id),purpose,state:"DRAFT_CONFIRMED",draft});
+      }
+      if(!eligibleManualCommand(row,purpose))return reply(res,409,"MANUAL_COMMAND_NOT_ADMITTED");
       if(await priorClaim(pool,id,purpose))return reply(res,409,"MANUAL_COMMAND_READBACK_REQUIRED");
-      const checked=await prepareManualG3RequestReceipt(pool,id,{raw:req.usG3RawBody,purpose,admin,allowCommandScope:true});
+      const checked=await prepareManualG3RequestReceipt(pool,id,{raw:req.usG3RawBody,purpose,admin,allowCommandScope:true,nativeScope:ctx?.native?s:undefined});
       if(!identicalCommandScope(checked?.commandScope,s)||!handoff.stage(s,req.usG3RawBody,checked))return reply(res,409,"MANUAL_COMMAND_NOT_READY");
       return res.status(202).json({ok:true,request_id:String(id),purpose,state:"WAIT_HUMAN"});
     }catch(e){return reply(res,e?.statusCode||e?.status||409,"MANUAL_COMMAND_EVIDENCE_UNAVAILABLE");}
@@ -1584,7 +1626,8 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
     try{
       if(raw){
         // Validate before claiming. Revalidation also runs inside the existing canonical action.
-        await prepareManualG3RequestReceipt(pool,id,{raw,purpose,admin:req.admin,allowCommandScope:true});
+        if(isNativeMRuntime()&&JSON.parse(raw.toString("utf8"))?.evidence_version==="g3_native_m_postcommit_v1")req[nativeAdmitted]=s;
+        await prepareManualG3RequestReceipt(pool,id,{raw,purpose,admin:req.admin,allowCommandScope:true,nativeScope:req[nativeAdmitted]});
       }
       await claimManualCommand(id,purpose,req);
       req[admitted]=true;
@@ -2286,7 +2329,7 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
 
     let masterReceipt,manualReceipt;
     try{
-      if(hasManualG3Envelope(req.body))manualReceipt=await prepareManualG3RequestReceipt(pool,requestId,{raw:req.usG3RawBody,purpose:"approve",admin:req.admin,allowCommandScope:req[admitted]===true});
+      if(hasManualG3Envelope(req.body))manualReceipt=await prepareManualG3RequestReceipt(pool,requestId,{raw:req.usG3RawBody,purpose:"approve",admin:req.admin,allowCommandScope:req[admitted]===true,nativeScope:req[nativeAdmitted]});
       masterReceipt=await prepareUsImportedMasterReceipt(pool,requestId,{manualReceipt,purpose:"approve",admin:req.admin});
     }
     catch(err){return res.status(resolveProvisionStatus(err)).json({ok:false,error:err.code||"US_MASTER_SOURCE_UNAVAILABLE"});}
@@ -2463,7 +2506,7 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
     const recovering=req.body?.recovery_decision==="return_to_validated";
     let masterReceipt,manualReceipt;
     try{
-      if(hasManualG3Envelope(req.body))manualReceipt=await prepareManualG3RequestReceipt(pool,requestId,{raw:req.usG3RawBody,purpose:"provision",admin:req.admin,allowCommandScope:req[admitted]===true});
+      if(hasManualG3Envelope(req.body))manualReceipt=await prepareManualG3RequestReceipt(pool,requestId,{raw:req.usG3RawBody,purpose:"provision",admin:req.admin,allowCommandScope:req[admitted]===true,nativeScope:req[nativeAdmitted]});
       if(!recovering)masterReceipt=await prepareUsImportedMasterReceipt(pool,requestId,{manualReceipt,purpose:"provision",admin:req.admin});
     }
     catch(err){return res.status(resolveProvisionStatus(err)).json({ok:false,error:err.code||"US_MASTER_SOURCE_UNAVAILABLE"});}

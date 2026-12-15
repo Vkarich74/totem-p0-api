@@ -4,6 +4,80 @@ import {effectiveSuccessorDecision} from "./usG3SuccessorPolicy.mjs";
 export const RELEASE_ADMITTED = false;
 export const IDS = Object.freeze({reader:32, writer:33, reviewer:6, reviewerGroup:107, company:4, site:5, team:8});
 export const MODE = 'reader_writer_reviewer_attested_readback_v2';
+export const NATIVE_M_MODE = 'odoo_server_committed_m_v1';
+// One optional service-level value, injected by protected deployment configuration.
+// This module never takes an address, key or deployment scope from request data.
+const NATIVE_WINDOW_PARAM="TOTEM_US_ODOO_M_ADDRESS_GRANT";
+const NATIVE_DIRECTIONS=Object.freeze(["intake","reconcile","approve","provision"]);
+const NATIVE_WINDOW_FIELDS=Object.freeze(["source_key","partner_id","lead_id","company_id","website_id","team_id","revision","witness_id","source_hash","kid","pin","not_before_ms","expires_at_ms","purposes"]);
+function nativeMWindow(env,t){
+ const raw=env[NATIVE_WINDOW_PARAM];
+ if(typeof raw!=="string"||raw.length===0||raw.length>2048||!Number.isSafeInteger(t))return null;
+ let g;
+ try{g=JSON.parse(raw);}catch{return null;}
+ if(!g||Object.getPrototypeOf(g)!==Object.prototype||!exactKeys(g,NATIVE_WINDOW_FIELDS)||
+    g.company_id!==IDS.company||g.website_id!==IDS.site||g.team_id!==IDS.team||
+    ![g.partner_id,g.lead_id,g.witness_id,g.not_before_ms,g.expires_at_ms].every(safeId)||
+    g.source_key!=="odoo-us-partner-"+g.partner_id||!["1","2"].includes(g.revision)||!sha(g.source_hash)||
+    !stringKid(g.kid)||!sha(g.pin)||g.kid!==env.TOTEM_US_ODOO_G3_MANUAL_EVIDENCE_KID||
+    g.pin!==env.TOTEM_US_ODOO_G3_MANUAL_EVIDENCE_SPKI_SHA256||
+    !Array.isArray(g.purposes)||g.purposes.length===0||g.purposes.length>NATIVE_DIRECTIONS.length||
+    new Set(g.purposes).size!==g.purposes.length||g.purposes.some(p=>!NATIVE_DIRECTIONS.includes(p))||
+    g.expires_at_ms<=g.not_before_ms||g.expires_at_ms-g.not_before_ms>2700000||
+    t<g.not_before_ms||t>=g.expires_at_ms||
+    env.TOTEM_US_ADMIN_MANUAL_ACTIVATION==="true"||env.TOTEM_US_ODOO_INTAKE_ENABLED==="true"||
+    env.TOTEM_US_ODOO_INTAKE_RELEASE_APPROVED==="true"||
+    env.TOTEM_US_ODOO_G3_FIRST_INTAKE_SCOPE||env.TOTEM_US_ODOO_M_COMMAND_SCOPE)return null;
+ return Object.freeze({...g,purposes:Object.freeze(g.purposes)});
+}
+export function isNativeMRuntime(env=process.env,now=Date.now()){
+ return nativeMWindow(env,now)!==null;
+}
+function nativePurposeWindow(purpose,env,now){
+ const g=nativeMWindow(env,now);
+ return g?.purposes.includes(purpose)?g:null;
+}
+export function nativeMEnvelopeInWindow(body,purpose,env=process.env,now=Date.now()){
+ const g=nativePurposeWindow(purpose,env,now),e=body?.evidence,l=e?.lead,n=e?.native_committed;
+ if(!g)return false;
+ return body?._model==="crm.lead"&&body.market_code==="US"&&body._id===g.lead_id&&body.kid===g.kid&&
+   e?.purpose===purpose&&e.installation==="totem-platform"&&e.company_id===g.company_id&&
+   e.website_id===g.website_id&&e.team_id===g.team_id&&e.actor_uid===null&&
+   e.partner?.id===g.partner_id&&e.partner.x_totem_us_account_kind==="salon"&&
+   l?.id===g.lead_id&&relation(l.company_id)===g.company_id&&relation(l.team_id)===g.team_id&&
+   relation(l.x_totem_us_source_partner_id)===g.partner_id&&l.x_totem_us_website_id===g.website_id&&
+   l.x_totem_us_source_key===g.source_key&&l.x_totem_us_source_revision===g.revision&&
+   l.x_totem_us_source_hash===g.source_hash&&n?.witness_id===g.witness_id&&n.revision===g.revision&&
+   n.source_hash===g.source_hash&&
+   (purpose==="intake"||purpose==="reconcile"?e.request_id===null:safeId(e.request_id))&&
+   Number.isSafeInteger(e.observed_start_ms)&&Number.isSafeInteger(e.observed_end_ms)&&
+   e.observed_start_ms>=g.not_before_ms&&e.observed_end_ms<g.expires_at_ms;
+}
+export function nativeMProvenanceInWindow(p,proof,purpose,env=process.env,now=Date.now()){
+ const g=nativePurposeWindow(purpose,env,now);
+ if(!g)return false;
+ return p?.authority_mode===NATIVE_M_MODE&&p.authority_kid===g.kid&&p.purpose===purpose&&
+   p.source_request_id===g.source_key&&p.source_partner_id===g.partner_id&&p.odoo_lead_id===g.lead_id&&
+   p.native_witness_id===g.witness_id&&p.source_revision===g.revision&&p.source_hash===g.source_hash&&
+   proof?.source_request_id===g.source_key&&proof.source_partner_id===g.partner_id&&
+   proof.source_company_id===g.company_id&&proof.source_website_id===g.website_id&&
+   proof.owner_type==="salon"&&(purpose==="intake"||purpose==="reconcile"?p.request_id===null:safeId(p.request_id));
+}
+export function nativeMCommandInWindow(scope,env=process.env,now=Date.now()){
+ const g=nativePurposeWindow(scope?.purpose,env,now);
+ return Boolean(g&&["approve","provision"].includes(scope?.purpose)&&
+    scope.partnerId===g.partner_id&&scope.leadId===g.lead_id&&scope.revision===g.revision&&
+    scope.sourceHash===g.source_hash&&safeId(scope.requestId)&&Number.isSafeInteger(scope.expiresAt)&&
+    scope.expiresAt>now&&scope.expiresAt<=g.expires_at_ms);
+}
+export function nativeMStoredRowInWindow(scope,row,p,env=process.env,now=Date.now()){
+ const g=nativePurposeWindow(scope?.purpose,env,now);
+ return Boolean(g)&&nativeMCommandInWindow(scope,env,now)&&p?.authority_mode===NATIVE_M_MODE&&
+   [g.partner_id,String(g.partner_id)].includes(row?.source_partner_id)&&row.source_request_id===g.source_key&&
+   p.authority_kid===g.kid&&p.native_witness_id===g.witness_id&&p.source_request_id===g.source_key&&
+   p.source_partner_id===g.partner_id&&p.odoo_lead_id===g.lead_id&&
+   p.source_revision===g.revision&&p.source_hash===g.source_hash;
+}
 const denied = reason => {throw Object.assign(new Error('US_G3_AUTHORITY_HOLD_'+reason),{code:'US_G3_AUTHORITY_HOLD_'+reason});};
 const require = (ok, reason) => {if (!ok) denied(reason);};
 const ident = v => Number.isSafeInteger(v) && v>2;
@@ -30,12 +104,13 @@ export function runtimeReleaseAllowed() { return RELEASE_ADMITTED; }
 // Gate for the established consumer AFTER all existing strict parsing, key and signature
 // checks. Trust values are taken from protected server key registry, never request JSON.
 export function verifySignedAuthority(evidence,kid,verifiedFingerprint,trust) {
-  require(trust?.mode===MODE&&stringKid(trust?.kid)&&stringKid(trust?.retiredOwnerKid)&&
+  const native=trust?.mode===NATIVE_M_MODE;
+  require((native||trust?.mode===MODE)&&stringKid(trust?.kid)&&stringKid(trust?.retiredOwnerKid)&&
     trust.kid!==trust.retiredOwnerKid&&sha(trust?.fingerprint)&&sha(trust?.retiredOwnerFingerprint)&&
     trust.fingerprint!==trust.retiredOwnerFingerprint&&kid===trust.kid&&
     verifiedFingerprint===trust.fingerprint, 'KEY_BINDING');
   require(evidence?.installation==='totem-platform'&&evidence.company_id===IDS.company&&
-    evidence.website_id===IDS.site&&evidence.team_id===IDS.team&&evidence.actor_uid===IDS.reader,'SCOPE');
+    evidence.website_id===IDS.site&&evidence.team_id===IDS.team&&(native?evidence.actor_uid===null:evidence.actor_uid===IDS.reader),'SCOPE');
   const p=evidence.partner, l=evidence.lead, w=evidence.witness;
   const successor=effectiveSuccessorDecision(evidence);
   const pid=p?.id, lid=l?.id;
@@ -46,6 +121,13 @@ export function verifySignedAuthority(evidence,kid,verifiedFingerprint,trust) {
     relation(l.stage_id)===82&&relation(l.partner_id)===pid&&
     relation(l.x_totem_us_source_partner_id)===pid&&l.x_totem_us_website_id===IDS.site&&
     l.x_totem_us_source_revision===(successor?'2':'1')&&sha(l.x_totem_us_source_hash),'SOURCE');
+  if(native){
+    require(p.x_totem_us_account_kind==='salon'&&evidence.target===null,'NATIVE_SALON');
+    const n=evidence.native_committed;
+    require(exactKeys(n,['method','witness_id','source_hash','revision'])&&
+      n.method==='action1185_server_postcommit'&&safeId(n.witness_id)&&n.revision===(successor?'2':'1')&&
+      n.source_hash===l.x_totem_us_source_hash,'NATIVE_COMMITTED');
+  }else require(!Object.hasOwn(evidence,'native_committed'),'NATIVE_COMMITTED');
   require(relation(p.x_totem_us_approved_by_id)===(successor?2:IDS.reviewer),'APPROVER');
   const needsTarget=p.x_totem_us_account_kind==='master'&&p.x_totem_us_master_entry_mode==='existing_salon';
   if (needsTarget) {

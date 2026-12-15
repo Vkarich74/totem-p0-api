@@ -2,7 +2,7 @@ import {readManualOperatorScope} from "../services/provision/usG3ManualAdminComm
 import {assertManualOperatorBinding} from "../services/provision/usG3ManualEvidenceVerifier.js";
 import {isVerifiedSessionClaim} from "../auth/verifiedSessionContract.js";
 import jwt from "jsonwebtoken";
-import {isUsOdooIntakeHint,usOdooIntakeEnabled,assertUsOdooIntakeHeader,firstManualG3IntakeMatches} from "../services/provision/usApprovedOdooSalonIntake.js";
+import {isUsOdooIntakeHint,usOdooIntakeEnabled,assertUsOdooIntakeHeader,firstManualG3IntakeMatches,isNativeMIntakeCandidate} from "../services/provision/usApprovedOdooSalonIntake.js";
 import { pool } from "../db.js";
 import {
   isAuthResolveSessionExpired,
@@ -101,7 +101,15 @@ export default async function AdminRuntimeGuard(req, res, next) {
     if(req.headers.authorization!==undefined||req.query?.market!=="US"||Object.keys(req.query).length!==1)
       return res.status(403).json({ok:false,error:"MANUAL_COMMAND_NOT_ADMITTED"});
     const {purpose}=req.body?.evidence??{};
-    const scope=readManualOperatorScope({purpose,requestId:Number(operatorPath[1])});
+    const native=req.body?.evidence_version==="g3_native_m_postcommit_v1";
+    const e=req.body?.evidence, source=e?.lead;
+    const nativeScope=native?{
+      purpose,requestId:Number(operatorPath[1]),
+      adminId:Number(req.headers["x-totem-m-admin-id"]),sessionId:req.headers["x-totem-m-admin-session"],
+      expiresAt:Number(req.headers["x-totem-m-scope-expiry"]),leadId:source?.id,partnerId:e?.partner?.id,
+      revision:source?.x_totem_us_source_revision,sourceHash:source?.x_totem_us_source_hash,
+    }:undefined;
+    const scope=readManualOperatorScope({purpose,requestId:Number(operatorPath[1]),nativeScope});
     if(!scope)return res.status(403).json({ok:false,error:"MANUAL_COMMAND_NOT_ADMITTED"});
     try{
       assertUsOdooIntakeHeader(req.headers,req.query);
@@ -110,7 +118,7 @@ export default async function AdminRuntimeGuard(req, res, next) {
       const session=await loadAdminRuntimeSession(scope.sessionId,scope.adminId);
       if(session.error)return res.status(401).json({ok:false,error:"MANUAL_COMMAND_NOT_ADMITTED"});
       // Separate, prepare-only context. Never attach req.admin for this caller.
-      req.manualMPrepare=Object.freeze({admin:session.admin,scope});
+      req.manualMPrepare=Object.freeze({admin:session.admin,scope,native});
       return next();
     }catch{
       return res.status(403).json({ok:false,error:"MANUAL_COMMAND_NOT_ADMITTED"});
@@ -120,7 +128,7 @@ export default async function AdminRuntimeGuard(req, res, next) {
     if(isUsOdooIntakeHint(req.body)){
       const manual=["evidence_version","evidence","kid","signature"].some(k=>Object.hasOwn(req.body??{},k));
       const purpose=req.body?.evidence?.purpose==="reconcile"?"reconcile":"intake";
-      if(req.method!=="POST"||(manual?!firstManualG3IntakeMatches(req.body,process.env,purpose):!usOdooIntakeEnabled()))
+      if(req.method!=="POST"||(manual?(!isNativeMIntakeCandidate(req.body,process.env,purpose)&&!firstManualG3IntakeMatches(req.body,process.env,purpose)):!usOdooIntakeEnabled()))
         return res.status(409).json({ok:false,error:"ADMIN_US_ODOO_INTAKE_HOLD"});
       try{assertUsOdooIntakeHeader(req.headers,req.query);}
       catch(e){return res.status(401).json({ok:false,error:"UNAUTHORIZED"});}

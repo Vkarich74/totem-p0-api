@@ -12,6 +12,11 @@ export function createManualCommandHandoff(now=Date.now){
    if(!Number.isSafeInteger(until)||until-now()<2000)return false;
    slot={scope,raw:Buffer.from(raw),until};return true;
   },
+  scopeFor(admin,purpose,requestId){
+   expire();const s=slot?.scope;
+   return s&&admin?.role==="admin"&&String(admin.user_id)===String(s.adminId)&&admin.session_id===s.sessionId&&
+     s.purpose===purpose&&s.requestId===requestId?s:null;
+  },
   ready(scope){expire();return !!slot&&identicalCommandScope(slot.scope,scope);},
   take(scope){expire();if(!slot||!identicalCommandScope(slot.scope,scope))return null;
    const b=slot.raw;slot=null;return b;},

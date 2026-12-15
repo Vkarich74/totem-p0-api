@@ -5,7 +5,12 @@ import {createUsOdooApprovedSourceClient} from "../billing/usOdooReadOnlyClient.
 import {registerVerifiedUsOdooSources} from "./usOdooSourceRegistration.js";
 import {validG3ApproverId} from "./usOdooG3SealProof.js";
 
-import { IDS } from "./authority-policy.mjs";
+import { IDS, NATIVE_M_MODE, nativeMEnvelopeInWindow } from "./authority-policy.mjs";
+import { NATIVE_M_WIRE } from "./usG3ManualEvidenceWire.js";
+export function isNativeMIntakeCandidate(body,env=process.env,purpose="intake",now=Date.now()){
+ return ["intake","reconcile"].includes(purpose)&&body?.evidence_version===NATIVE_M_WIRE&&
+     nativeMEnvelopeInWindow(body,purpose,env,now);
+}
 import {normalizeContactPhone} from "../contactPhone.js";
 import {US_COUNTRY_PACK} from "../../market-context/country-packs/US.js";
 const problem=(code,status=409)=>Object.assign(Error(code),{code,status});
@@ -283,7 +288,8 @@ export async function registerApprovedUsOdooSalon({pool,body,raw,headers,query,
  env=process.env,createClient=createUsOdooApprovedSourceClient,createExistingOpeningRequest,readVerifiedTargetGeo}={}){
  const manual=["evidence_version","evidence","kid","signature"].some(k=>Object.hasOwn(body??{},k));
  // General release stays HOLD; scoped intake never enables the ID-only reader.
- if(manual?!firstManualG3IntakeMatches(body,env):!usOdooIntakeEnabled(env))throw problem("ADMIN_US_ODOO_INTAKE_HOLD");
+ const native=isNativeMIntakeCandidate(body,env);
+ if(manual?(!native&&!firstManualG3IntakeMatches(body,env)):!usOdooIntakeEnabled(env))throw problem("ADMIN_US_ODOO_INTAKE_HOLD");
  assertUsOdooIntakeHeader(headers,query,env);
  if(typeof createExistingOpeningRequest!=="function")throw problem("US_ODOO_INTAKE_CALLBACK_REQUIRED",500);
  const targetGeo=readVerifiedTargetGeo??createG3TargetGeoReader(pool);
@@ -293,7 +299,7 @@ export async function registerApprovedUsOdooSalon({pool,body,raw,headers,query,
   const {verifyManualG3Evidence}=await import("./usG3ManualEvidenceVerifier.js");
   verified=await verifyManualG3Evidence(raw,{purpose:"intake",headers,query,env,readVerifiedTargetGeo:targetGeo});
   leadId=verified[0].provenance.odoo_lead_id;
-  if(leadId!==body._id)fail("MANUAL_BODY_MISMATCH");
+  if(leadId!==body._id||(native&&verified.some(v=>v.provenance.authority_mode!==NATIVE_M_MODE)))fail("MANUAL_BODY_MISMATCH");
  }else{
   leadId=hintId(body);
   let url;try{url=new URL(env.TOTEM_US_ODOO_URL);}catch{throw problem("US_ODOO_SOURCE_CONFIG_REQUIRED",503);}
@@ -303,7 +309,7 @@ export async function registerApprovedUsOdooSalon({pool,body,raw,headers,query,
   ({readerUid,reviewerIds}=readG3SourceReaderPolicy(env));
  }
  const assertFresh=()=>{
-  if(manual&&(!firstManualG3IntakeMatches(body,env)||!verified?.length||verified.some(v=>Date.now()-v.provenance.observed_end_ms>15000)))
+  if(manual&&(!(native?isNativeMIntakeCandidate(body,env):firstManualG3IntakeMatches(body,env))||!verified?.length||verified.some(v=>Date.now()-v.provenance.observed_end_ms>15000)))
    fail("MANUAL_FRESHNESS");
  };
  const results=await registerVerifiedUsOdooSources({pool,candidate:leadId,
@@ -349,9 +355,10 @@ function assertSameG3CommittedSource(existing,v){
   throw problem("US_ODOO_EXISTING_SOURCE_REVIEW_REQUIRED");
 }
 export async function readCommittedManualG3Intake({pool,body,raw,headers,query,env=process.env}={}){
- if(!firstManualG3IntakeMatches(body,env,"reconcile"))throw problem("ADMIN_US_ODOO_INTAKE_HOLD");
+ const native=isNativeMIntakeCandidate(body,env,"reconcile");
+ if(!native&&!firstManualG3IntakeMatches(body,env,"reconcile"))throw problem("ADMIN_US_ODOO_INTAKE_HOLD");
  assertUsOdooIntakeHeader(headers,query,env);
- const scope=firstManualG3IntakeScope(env);
+ let scope=native?null:firstManualG3IntakeScope(env);
  const db=await pool.connect();
  let discard=false;
  const unresolved=()=>{throw problem("US_ODOO_G3_RECOVERY_NOT_CONFIRMED");};
@@ -362,6 +369,11 @@ export async function readCommittedManualG3Intake({pool,body,raw,headers,query,e
   await db.query("SET LOCAL idle_in_transaction_session_timeout='6s'");
   const {verifyManualG3Evidence}=await import("./usG3ManualEvidenceVerifier.js");
   const verified=await verifyManualG3Evidence(raw,{purpose:"reconcile",headers,query,env,readVerifiedTargetGeo:createG3TargetGeoReader(db)});
+  if(native){
+    const p=verified[0]?.provenance;
+    if(!p||p.authority_mode!==NATIVE_M_MODE||verified.some(v=>v.provenance.authority_mode!==NATIVE_M_MODE))unresolved();
+    scope=Object.freeze({leadId:p.odoo_lead_id,sourceHash:p.source_hash,partnerId:p.source_partner_id});
+  }
   if(!verified.length||verified.some(v=>v.provenance.odoo_lead_id!==scope.leadId||v.provenance.source_hash!==scope.sourceHash||v.proof.partner_id!==scope.partnerId))unresolved();
   const rows=(await db.query(
    "SELECT id,owner_type,status,source_partner_id,source_request_id,moderation_case_id,created_owner_id,created_auth_user_id,precheck_result_json FROM public.owner_opening_requests WHERE source_namespace='odoo_online' AND source_company_id=4 AND source_website_id=5 AND (source_request_id=$1 OR source_partner_id=$2) LIMIT 3",
@@ -380,7 +392,7 @@ export async function readCommittedManualG3Intake({pool,body,raw,headers,query,e
    return {request_id:Number(r.id),owner_type:r.owner_type,status:r.status,duplicate:true};
   });
   if(new Set(requests.map(r=>r.request_id)).size!==requests.length||
-     !firstManualG3IntakeMatches(body,env,"reconcile")||
+     !(native?isNativeMIntakeCandidate(body,env,"reconcile"):firstManualG3IntakeMatches(body,env,"reconcile"))||
      verified.some(v=>Date.now()-v.provenance.observed_end_ms>15000))unresolved();
   await db.query("COMMIT");
   return {outcome:"COMMITTED_READBACK",lead_id:scope.leadId,source_partner_id:scope.partnerId,source_hash:scope.sourceHash,requests,retryAllowed:false};

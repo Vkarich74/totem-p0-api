@@ -1,8 +1,7 @@
-// This is a one-source successor format, not an authorization grant. The established
+// This successor format proves lineage, not an authorization grant. The established
 // signed intake and session-bound command scopes enforce authorization independently.
 import {createHash} from "node:crypto";
-export const SUCCESSOR_PARTNER_ID=617;
-const asId=x=>x===SUCCESSOR_PARTNER_ID;
+const sourceId=x=>Number.isSafeInteger(x)&&x>0;
 const rel=x=>Array.isArray(x)&&x.length===2&&Number.isSafeInteger(x[0])?x[0]:null;
 const hash=x=>typeof x==="string"&&/^[a-f0-9]{64}$/.test(x);
 const iso=x=>typeof x==="string"&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(x)&&
@@ -25,7 +24,18 @@ const relationKeys=new Set(["company_id","website_id","x_totem_us_master_salon_i
 const scalar=(k,x)=>relationKeys.has(k)?rel(x):x===false?null:x;
 export const SUCCESSOR_WIRE="g3_owner_admin_evidence_successor_v3";
 export function sourceRevisionAllowed(rev,pid,env=process.env) {
- return rev==="1"||(rev==="2"&&asId(pid));
+ if(rev==="1")return true;
+ if(rev!=="2"||!sourceId(pid))return false;
+ // Legacy admission is still exact when separately configured. Do not populate
+ // these retired pilot scopes to enable the native path.
+ for(const value of [env.TOTEM_US_ODOO_G3_FIRST_INTAKE_SCOPE,env.TOTEM_US_ODOO_M_COMMAND_SCOPE]){
+  if(typeof value!=="string"||!value||value.length>1024)continue;
+  try{
+   const s=JSON.parse(value);
+   if(s?.partnerId===pid&&s.revision==="2")return true;
+  }catch{}
+ }
+ return false;
 }
 export function effectiveSuccessorDecision(e,env=process.env) {
  if(!e?.successor&&!e?.successor_repeat)return null;
@@ -34,7 +44,9 @@ export function effectiveSuccessorDecision(e,env=process.env) {
     !exact(x.seal,PK)||!exact(y.seal,PK)||!exact(x.decision,EK)||!exact(y.decision,EK)||
     canonical(x.seal)!==canonical(y.seal)||canonical(x.decision)!==canonical(y.decision))return null;
  const old=x.seal,d=x.decision;
- if(!sourceRevisionAllowed("2",p?.id,env)||l?.x_totem_us_source_revision!=="2"||e.target!==null||
+ const native=e.native_committed?.method==="action1185_server_postcommit"&&e.native_committed.revision==="2"&&
+   Number.isSafeInteger(p?.id)&&p.id>0;
+ if((!native&&!sourceRevisionAllowed("2",p?.id,env))||l?.x_totem_us_source_revision!=="2"||e.target!==null||
     !V2_ROLES.has(e.purpose)||p.active!==true||rel(p.company_id)!==4||rel(p.website_id)!==5||
     p.x_totem_us_account_kind!=="salon"||p.x_totem_us_profile_status!=="approved"||
     p.x_totem_us_approval_revision!=="1"||rel(p.x_totem_us_approved_by_id)!==2||
@@ -60,5 +72,7 @@ export function effectiveSuccessorDecision(e,env=process.env) {
  return Object.freeze(d);
 }
 export const isValidSuccessorSeal=(p,env=process.env)=>p?.source_schema==="g3_source_v2"&&
- p?.source_revision==="2"&&p?.source_approved_by_id===6&&sourceRevisionAllowed("2",p.source_partner_id,env)&&
+ p?.source_revision==="2"&&p?.source_approved_by_id===6&&
+ (sourceRevisionAllowed("2",p.source_partner_id,env)||(p.authority_mode==="odoo_server_committed_m_v1"&&
+    sourceId(p.source_partner_id)&&sourceId(p.native_witness_id)))&&
  hash(p.parent_approval_sha256)&&hash(p.independent_decision_sha256);
