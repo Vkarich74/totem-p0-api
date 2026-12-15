@@ -1411,7 +1411,7 @@ export async function createVerifiedUsIntakeRequest(db,verified,proof){
   const firstIntake=Boolean(p?.authority_mode===MODE&&scope&&verified.intake.market_code==="US"&&
     p.purpose==="intake"&&p.request_id===null&&p.odoo_lead_id===scope.leadId&&
     p.source_partner_id===scope.partnerId&&proof.source_partner_id===scope.partnerId&&
-    p.source_revision==="1"&&p.source_hash===scope.sourceHash&&
+    p.source_revision===scope.revision&&p.source_hash===scope.sourceHash&&
     p.authority_kid===process.env.TOTEM_US_ODOO_G3_MANUAL_EVIDENCE_KID);
   if(manual&&!firstIntake)
     throw Object.assign(new Error("US_ODOO_G3_FIRST_SOURCE_SCOPE_REQUIRED"),{code:"US_ODOO_G3_FIRST_SOURCE_SCOPE_REQUIRED",status:409});

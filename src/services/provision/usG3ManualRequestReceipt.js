@@ -1,3 +1,4 @@
+import {isValidSuccessorSeal} from "./usG3SuccessorPolicy.mjs";
 // V2 manual evidence is a trusted operator attestation, not an independent Odoo read.
 // Preparation is outside the DB transaction; consumption is bound to a locked request.
 import {verifyManualG3Evidence,manualG3EvidenceEnabled} from "./usG3ManualEvidenceVerifier.js";
@@ -32,7 +33,7 @@ export function readStoredManualSalonContact(r){
     r.precheck_result_json?.normalized?.market_code!=="US"||
     p?.authority_mode!==MODE||p.entry_mode!=="salon"||p.role_set!=="salon"||
     !id(r.source_partner_id)||id(p.source_partner_id)!==id(r.source_partner_id)||
-    p.source_revision!=="1"||!c)return null;
+    (p.source_revision!=="1"&&!isValidSuccessorSeal(p))||!c)return null;
  if(typeof c!=="object"||Array.isArray(c)||Object.keys(c).length!==1)fail();
  const identity=normalizeContactPhone(r.phone_normalized);
  const business=US_COUNTRY_PACK.normalizeBusinessPhone(c.phone);
