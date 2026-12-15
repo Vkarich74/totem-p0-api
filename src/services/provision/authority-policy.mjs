@@ -1,3 +1,4 @@
+import {effectiveSuccessorDecision} from "./usG3SuccessorPolicy.mjs";
 // CH409 — offline authority candidate for the existing manual G3 evidence chain.
 // Never import this from an active route until the trusted native readback is installed.
 export const RELEASE_ADMITTED = false;
@@ -36,6 +37,7 @@ export function verifySignedAuthority(evidence,kid,verifiedFingerprint,trust) {
   require(evidence?.installation==='totem-platform'&&evidence.company_id===IDS.company&&
     evidence.website_id===IDS.site&&evidence.team_id===IDS.team&&evidence.actor_uid===IDS.reader,'SCOPE');
   const p=evidence.partner, l=evidence.lead, w=evidence.witness;
+  const successor=effectiveSuccessorDecision(evidence);
   const pid=p?.id, lid=l?.id;
   require(safeId(pid)&&safeId(lid)&&l.active===true&&l.type==='lead'&&p.active===true&&
     relation(p.company_id)===IDS.company&&relation(p.website_id)===IDS.site&&
@@ -43,8 +45,8 @@ export function verifySignedAuthority(evidence,kid,verifiedFingerprint,trust) {
     relation(l.company_id)===IDS.company&&relation(l.team_id)===IDS.team&&
     relation(l.stage_id)===82&&relation(l.partner_id)===pid&&
     relation(l.x_totem_us_source_partner_id)===pid&&l.x_totem_us_website_id===IDS.site&&
-    l.x_totem_us_source_revision==='1'&&sha(l.x_totem_us_source_hash),'SOURCE');
-  require(relation(p.x_totem_us_approved_by_id)===IDS.reviewer,'APPROVER');
+    l.x_totem_us_source_revision===(successor?'2':'1')&&sha(l.x_totem_us_source_hash),'SOURCE');
+  require(relation(p.x_totem_us_approved_by_id)===(successor?2:IDS.reviewer),'APPROVER');
   const needsTarget=p.x_totem_us_account_kind==='master'&&p.x_totem_us_master_entry_mode==='existing_salon';
   if (needsTarget) {
     const target=evidence.target;
@@ -55,7 +57,7 @@ export function verifySignedAuthority(evidence,kid,verifiedFingerprint,trust) {
   } else require(evidence.target===null,'TARGET');
   require(exactKeys(w,WITNESS)&&w.module==='totem_us_bridge'&&w.name==='company4_site5_partner_'+pid&&
     w.model==='crm.lead'&&w.res_id===lid&&w.noupdate===true,'WITNESS');
-  return Object.freeze({leadId:lid,sourcePartnerId:pid,sourceHash:l.x_totem_us_source_hash,needsTarget});
+  return Object.freeze({leadId:lid,sourcePartnerId:pid,sourceHash:l.x_totem_us_source_hash,needsTarget,revision:successor?"2":"1"});
 }
 
 // Producer supplement. "native" MUST come from the exact existing scoped server readback,
@@ -82,7 +84,7 @@ export function verifyNativeReadback(evidence,kid,verifiedFingerprint,trust,nati
     native.writerSnapshotUid===IDS.writer&&native.writerReadyUid===IDS.writer&&native.writerWitnessUid===IDS.writer&&
     safeId(native.snapshotWitnessId)&&native.snapshotWitnessId===native.readyWitnessId,'NATIVE_ACTORS');
   require(native.leadId===v.leadId&&native.sourcePartnerId===v.sourcePartnerId&&
-    native.sourceHash===v.sourceHash&&native.revision==='1'&&native.readyStage===82&&
+    native.sourceHash===v.sourceHash&&native.revision===v.revision&&native.readyStage===82&&
     native.originVerified===true&&native.sealVerified===true&&native.revoked===false&&native.repeatMatched===true,'NATIVE_STATE');
   return v;
 }

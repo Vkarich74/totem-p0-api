@@ -1,3 +1,4 @@
+import {SUCCESSOR_WIRE,sourceRevisionAllowed,effectiveSuccessorDecision} from "./usG3SuccessorPolicy.mjs";
 // G3 candidate: sealed Odoo company4/site5 intake only. No payment, activation, provision or email grant.
 import {timingSafeEqual,createHash} from "node:crypto";
 import {createUsOdooApprovedSourceClient} from "../billing/usOdooReadOnlyClient.js";
@@ -54,7 +55,7 @@ export function firstManualG3IntakeScope(env=process.env,now=Date.now()){
  if(!s||typeof s!=="object"||Array.isArray(s)||Object.keys(s).length!==firstScopeKeys.length||
     !firstScopeKeys.every(k=>Object.hasOwn(s,k))||
     s.companyId!==IDS.company||s.siteId!==IDS.site||s.teamId!==IDS.team||
-    s.ownerType!=="salon"||s.revision!=="1"||
+    s.ownerType!=="salon"||!sourceRevisionAllowed(s.revision,s.partnerId,env)||
     ![s.partnerId,s.leadId,s.notBefore,s.expiresAt,now].every(id)||
     s.notBefore>now||s.expiresAt<=now||s.expiresAt-s.notBefore>300000||
     typeof s.sourceHash!=="string"||!/^[a-f0-9]{64}$/.test(s.sourceHash)||
@@ -68,8 +69,9 @@ export function firstManualG3IntakeScope(env=process.env,now=Date.now()){
 export function firstManualG3IntakeMatches(body,env=process.env,purpose="intake"){
  if(!["intake","reconcile"].includes(purpose))return false;
  const scope=firstManualG3IntakeScope(env),e=body?.evidence,l=e?.lead,p=e?.partner;
+ const successor=effectiveSuccessorDecision(e,env);
  return Boolean(scope&&body?._model==="crm.lead"&&body.market_code==="US"&&body.kid===scope.kid&&
- body.evidence_version==="g3_owner_admin_evidence_v2"&&body._id===scope.leadId&&
+ body.evidence_version===(successor?SUCCESSOR_WIRE:"g3_owner_admin_evidence_v2")&&body._id===scope.leadId&&
  e?.purpose===purpose&&e.request_id===null&&e.target===null&&e.installation==="totem-platform"&&
  e.company_id===scope.companyId&&e.website_id===scope.siteId&&e.team_id===scope.teamId&&e.actor_uid===IDS.reader&&
  id(e.observed_start_ms)&&id(e.observed_end_ms)&&e.observed_start_ms>=scope.notBefore&&e.observed_end_ms<scope.expiresAt&&
@@ -77,8 +79,8 @@ export function firstManualG3IntakeMatches(body,env=process.env,purpose="intake"
  relation(l.company_id)===scope.companyId&&relation(l.team_id)===scope.teamId&&relation(l.stage_id)===82&&
  relation(l.x_totem_us_source_partner_id)===scope.partnerId&&relation(l.partner_id)===scope.partnerId&&
  p?.id===scope.partnerId&&p.x_totem_us_account_kind===scope.ownerType&&relation(p.company_id)===scope.companyId&&
- relation(p.website_id)===scope.siteId&&relation(p.x_totem_us_approved_by_id)===IDS.reviewer&&
- p.x_totem_us_profile_status==="approved"&&p.x_totem_us_approval_revision===scope.revision&&
+ relation(p.website_id)===scope.siteId&&relation(p.x_totem_us_approved_by_id)===(successor?2:IDS.reviewer)&&
+ p.x_totem_us_profile_status==="approved"&&p.x_totem_us_approval_revision==="1"&&scope.revision===(successor?"2":"1")&&
  l.x_totem_us_source_hash===scope.sourceHash&&l.x_totem_us_source_revision===scope.revision);
 }
 
@@ -131,13 +133,16 @@ const approvedAt=v=>{
  if(iso.slice(0,19).replace("T"," ")!==v)fail("APPROVAL_TIME");
  return iso.slice(0,19)+"Z";
 };
-export function canonicalG3Projection(p,{reviewerIds,now=Date.now(),env=process.env,distinctContact=false}={}){
+export function canonicalG3Projection(p,{reviewerIds,now=Date.now(),env=process.env,distinctContact=false,successorEvidence=null}={}){
  if(!p||!id(p.id)||p.active!==true||relation(p.company_id)!==4||relation(p.website_id)!==5||
  p.x_totem_us_profile_status!=="approved"||p.x_totem_us_approval_revision!=="1")fail("SOURCE_SCOPE");
- const reviewer=relation(p.x_totem_us_approved_by_id);
+ const successor=successorEvidence?.partner===p?effectiveSuccessorDecision(successorEvidence,env):null;
+ if(successorEvidence&&!successor)fail("SUCCESSOR");
+ const reviewer=successor?successor.decision_author:relation(p.x_totem_us_approved_by_id);
  if(!validG3ApproverId(reviewer,env)||!Array.isArray(reviewerIds)||!reviewerIds.includes(reviewer))fail("REVIEWER");
- const at=approvedAt(p.x_totem_us_approved_at);
- if(!Number.isFinite(now)||Date.parse(at)>now||!Number.isFinite(stamp(p.write_date))||Date.parse(at)>stamp(p.write_date))fail("APPROVAL_TIME");
+ const at=successor?successor.decision_at_utc:approvedAt(p.x_totem_us_approved_at);
+ const parentAt=successor?approvedAt(p.x_totem_us_approved_at):at;
+ if(!Number.isFinite(now)||Date.parse(at)>now||!Number.isFinite(stamp(p.write_date))||Date.parse(parentAt)>stamp(p.write_date))fail("APPROVAL_TIME");
  const kind=p.x_totem_us_account_kind,mode=kind==="salon"?"salon":p.x_totem_us_master_entry_mode;
  if(!["salon","master"].includes(kind)||(kind==="salon"&&opt(p.x_totem_us_master_entry_mode)!==null)||
  (kind==="master"&&!["existing_salon","own_salon"].includes(mode)))fail("ROLE");
@@ -152,6 +157,7 @@ export function canonicalG3Projection(p,{reviewerIds,now=Date.now(),env=process.
  business_zip:text(p.x_totem_us_business_zip),business_country:mode==="existing_salon"?null:"US",
  business_slug:text(p.x_totem_us_business_slug),business_description:text(p.x_totem_us_business_description),
  business_website:text(p.x_totem_us_business_website)};
+ if(successor)Object.assign(d,{schema:"g3_source_v2",revision:"2",parent_approval_sha256:successor.parent_seal_sha256,independent_decision_sha256:successor.decision_sha256});
  const separateSalon=distinctContact===true&&mode==="salon";
  const identity=separateSalon?normalizeContactPhone(d.identity_phone):null;
  if(!(separateSalon?(identity.ok&&identity.phone===d.identity_phone):phoneOK(d.identity_phone))||d.email!==d.email.toLowerCase()||!/^[^@\s]+@[^@\s]+$/.test(d.email)||d.email.length>254)fail("IDENTITY");
@@ -245,6 +251,7 @@ export function buildVerifiedG3Roles({leadId,partner,lead,p,d,h,target,targetSea
     entry_mode:d.mode,role_set:roles.map(r=>r.owner_type).join(","),target_salon_partner_id:d.target_salon_partner_id,
     target_salon_slug:intake.salon_slug??null,target_salon_write_date:target?.write_date??null,
     source_schema:d.schema,source_revision:d.revision,source_hash:h,source_approved_at:d.approved_at,source_approved_by_id:d.approved_by_id,
+    ...(d.revision==="2"?{parent_approval_sha256:d.parent_approval_sha256,independent_decision_sha256:d.independent_decision_sha256}:{}),
     source_external_id:"totem_us_bridge.company4_site5_partner_"+partner,
     target_source_revision:targetSeal?.revision??null,target_source_hash:targetSeal?.hash??null,
     consent_status:d.mode==="existing_salon"?"REQUIRED":null})})));
@@ -338,7 +345,7 @@ function assertSameG3CommittedSource(existing,v){
     (saved.entry_mode??"salon")!==v.provenance.entry_mode||(saved.role_set??"salon")!==v.provenance.role_set||
     (saved.target_salon_partner_id??null)!==v.provenance.target_salon_partner_id||
     (saved.target_salon_slug??null)!==v.provenance.target_salon_slug||
-    ["source_schema","source_revision","source_hash","source_approved_at","source_approved_by_id","source_external_id","target_source_revision","target_source_hash"].some(k=>saved[k]!==v.provenance[k]))
+    ["source_schema","source_revision","source_hash","source_approved_at","source_approved_by_id","source_external_id","target_source_revision","target_source_hash","parent_approval_sha256","independent_decision_sha256"].some(k=>saved[k]!==v.provenance[k]))
   throw problem("US_ODOO_EXISTING_SOURCE_REVIEW_REQUIRED");
 }
 export async function readCommittedManualG3Intake({pool,body,raw,headers,query,env=process.env}={}){
