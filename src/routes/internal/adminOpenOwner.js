@@ -1,15 +1,12 @@
-import {assertUsOdooSourceNotRevoked,coordinateVerifiedUsOdooRevocation,assertUsOdooSuccessorMayReplaceLockedRequest} from "../../services/provision/usOdooSourceRegistration.js";
-import {readVerifiedNativeSourceRevocation} from "../../services/provision/usG3ManualEvidenceVerifier.js";
-import {signNativeDraftReceipt} from "../../services/provision/nativeDraftReceipt.mjs";
 import {readManualAdminCommandScope,scopeMatchesRequest,eligibleManualCommand,manualPurposes,identicalCommandScope} from "../../services/provision/usG3ManualAdminCommandScope.mjs";
 import {createManualCommandHandoff} from "../../services/provision/usG3ManualAdminCommandHandoff.mjs";
-import { MODE, NATIVE_M_MODE, isNativeMRuntime, nativeMProvenanceInWindow, nativeStoredProof } from "../../services/provision/authority-policy.mjs";
+import { MODE, NATIVE_M_MODE, isNativeMRuntime, nativeMProvenanceInWindow } from "../../services/provision/authority-policy.mjs";
 import {readUsOwnerQueueStats,readUsOwnerQueuePage,ownerQueueScope} from "../../services/provision/ownerOpeningQueueRead.js";
 import {usManualReleaseHold,inspectUsManualActivationWelcome} from "../../services/provision/usManualActivationWelcome.js";
 import {isUsAdminCommercialRoute,activateUsAdminRequest,assertUsAdminWelcomePreview,sendUsAdminWelcome,reconcileUsAdminWelcome} from "./usAdminCommercialRoutes.js";
 import {assertCanonicalUsProvisionResult} from "../../services/provision/usCanonicalSourceBoundary.js";
 import {validG3Seal,sameG3Seal} from "../../services/provision/usOdooG3SealProof.js";
-import {hasManualG3Envelope,prepareManualG3RequestReceipt,assertManualG3RequestReceipt,isManualG3Request,isScopedUsOdooRequest,assertUsOdooDispatchHold,readStoredManualSalonContact,issueAcceptedNativeCommand,manualCommandStillFresh} from "../../services/provision/usG3ManualRequestReceipt.js";
+import {hasManualG3Envelope,prepareManualG3RequestReceipt,assertManualG3RequestReceipt,isManualG3Request,isScopedUsOdooRequest,assertUsOdooDispatchHold,readStoredManualSalonContact} from "../../services/provision/usG3ManualRequestReceipt.js";
 import {prepareUsImportedMasterReceipt} from "../../services/provision/usImportedMasterProvision.js";
 import {isUsOdooIntakeHint,registerApprovedUsOdooSalon,firstManualG3IntakeScope,readCommittedManualG3Intake} from "../../services/provision/usApprovedOdooSalonIntake.js";
 import {kgSharedMasterEnabled,isKgSharedMasterCandidate,readKgSharedMasterCandidate,kgSharedMasterProof,assertKgSharedMasterPending,assertKgSharedMasterActivation} from "../../services/provision/kgSharedMasterIdentity.js";
@@ -895,7 +892,7 @@ async function writeOwnerOpeningAuditEvent(db, { request, eventType, admin, data
     ...data,
   };
 
-  const actor = admin.id==null&&!admin.email&&((admin.actor==="system:us_odoo_intake"&&["owner_opening.request_created","owner_opening.odoo_source_revised"].includes(eventType))||(admin.actor==="system:us_odoo_revocation"&&eventType==="owner_opening.odoo_source_revoked"))
+  const actor = admin.actor==="system:us_odoo_intake"&&admin.id==null&&!admin.email&&eventType==="owner_opening.request_created"
     ? admin.actor : admin.email || (admin.id ? `admin:${admin.id}` : "admin");
 
   return await insertDynamicPublicRow(db, "audit_events", {
@@ -1404,7 +1401,7 @@ async function createIntakeValidatedRequest(db,precheck,precheckForStorage,admin
       return request;
 
 }
-async function prepareVerifiedUsIntakeRequest(db,verified,proof){
+export async function createVerifiedUsIntakeRequest(db,verified,proof){
   if(!["salon","master"].includes(proof.owner_type)||verified.intake.owner_type!==proof.owner_type||
      verified.proof.owner_type!==proof.owner_type||proof.source_company_id!==4||proof.source_website_id!==5||
      verified.proof.partner_id!==proof.source_partner_id||verified.proof.source_request_id!==proof.source_request_id)
@@ -1434,54 +1431,8 @@ async function prepareVerifiedUsIntakeRequest(db,verified,proof){
       throw Object.assign(new Error("US_ODOO_INTAKE_BUSINESS_CONTACT_REQUIRED"),{code:"US_ODOO_INTAKE_BUSINESS_CONTACT_REQUIRED",status:409});
     stored.odoo_business_contact={phone:business};
   }
-  return {precheck,stored,native};
-}
-export async function createVerifiedUsIntakeRequest(db,verified,proof){
-  const {precheck,stored}=await prepareVerifiedUsIntakeRequest(db,verified,proof);
   return createIntakeValidatedRequest(db,precheck,stored,
     {id:null,email:"",actor:"system:us_odoo_intake"},verified.provenance,true);
-}
-export async function replaceVerifiedUsIntakeRequest(db,row,verified,proof){
-  // Both source and request are locked by the existing Intake transaction.
-  const {previous,revocation}=assertUsOdooSuccessorMayReplaceLockedRequest(row,verified);
-  const {precheck,stored,native}=await prepareVerifiedUsIntakeRequest(db,verified,proof);
-  const stale=()=>Object.assign(Error("US_ODOO_SUCCESSOR_REVOCATION_NOT_CONFIRMED"),
-     {code:"US_ODOO_SUCCESSOR_REVOCATION_NOT_CONFIRMED",status:409});
-  if(!native||!row.moderation_case_id)throw stale();
-  const {rows: revoked}=await db.query(
-    "SELECT id,created_at FROM public.audit_events WHERE event_type='owner_opening.odoo_source_revoked' AND data->>'request_id'=$1 AND data->'source'->>'source_hash'=$2 AND data->'source'->>'revision'=$3 ORDER BY id LIMIT 2",
-    [String(row.id),previous.source_hash,previous.source_revision]);
-  if(revoked.length!==1||!(Date.parse(verified.provenance.source_approved_at)>new Date(revoked[0].created_at).getTime()))throw stale();
-  const n=precheck.normalized;
-  const history=row.precheck_result_json.odoo_source_history??[];
-  if(!Array.isArray(history)||history.length!==0)throw stale();
-  const archived={...row.precheck_result_json};
-  delete archived.odoo_source_history;
-  stored.odoo_source_history=[{request_id:Number(row.id),status:row.status,
-     approved_at:row.approved_at??null,revocation,source_snapshot:archived}];
-  stored.odoo_source_successor={revision:verified.provenance.source_revision,hash:verified.provenance.source_hash};
-  const {rows}=await db.query(
-    `UPDATE public.owner_opening_requests SET status='validated',validated_at=NOW(),approved_at=NULL,
-      name=$2,slug_requested=$3,slug_final=$4,email=$5,phone_raw=$6,phone_normalized=$7,city=$8,address=$9,
-      description=$10,specialization=$11,work_mode=$12,salon_slug=$13,admin_notes=$14,precheck_result_json=$15::jsonb,
-      updated_at=NOW()
-      WHERE id=$1 AND status IN ('validated','approved') AND created_owner_id IS NULL
-      AND created_auth_user_id IS NULL AND provisioned_at IS NULL AND activated_at IS NULL RETURNING *`,
-    [row.id,n.name,n.slug_requested,n.slug_final,n.email,n.phone_raw,n.phone_normalized,n.city,n.address,
-     n.description,n.specialization,n.work_mode,n.salon_slug,n.admin_notes,JSON.stringify(stored)]);
-  if(rows.length!==1)throw stale();
-  const changed=await db.query(`UPDATE public.moderation_cases
-      SET data=data||jsonb_build_object('slug',$3::text,'email',$4::text),updated_at=NOW()
-      WHERE id=$1 AND status='review' AND data->>'entity_id'=$2 AND data->>'entity_type'='owner_opening_request'
-      RETURNING id`,[row.moderation_case_id,String(row.id),n.slug_final,n.email]);
-  if(changed.rows.length!==1)throw stale();
-  const audited=await writeOwnerOpeningAuditEvent(db,{request:rows[0],eventType:"owner_opening.odoo_source_revised",
-    admin:{id:null,email:null,actor:"system:us_odoo_intake"},
-    data:{previous_revision:previous.source_revision,previous_hash:previous.source_hash,revocation_event_id:Number(revoked[0].id),
-      source_revision:verified.provenance.source_revision,source_hash:verified.provenance.source_hash,
-      source_decision_sha256:verified.provenance.independent_decision_sha256}});
-  if(!audited?.id)throw stale();
-  return rows[0];
 }
 
 // The legacy global read is intentional only for omitted market or the
@@ -1553,12 +1504,6 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
   const admitted=Symbol("manual-command-M");
   const nativeAdmitted=Symbol("manual-command-M-native-scope");
   const base="/requests/:id/manual-command";
-  const acceptedCommand=Symbol("verified-accepted-source-command");
-  const canUseAccepted=(req,row,purpose)=>Boolean(isNativeMRuntime()&&
-    ["approve","provision"].includes(purpose)&&req.admin?.role==="admin"&&req.admin?.session_id&&
-    row?.source_namespace==="odoo_online"&&Number(row.source_company_id)===4&&Number(row.source_website_id)===5&&
-    row.owner_type==="salon"&&row.precheck_result_json?.normalized?.market_code==="US"&&
-    row.precheck_result_json?.odoo_source_revocation==null&&nativeStoredProof(row.precheck_result_json?.odoo_source_proof));
   const grant=(req,purpose,id)=>{
     const nativeScope=isNativeMRuntime()?(req[nativeAdmitted]??handoff.scopeFor(req.admin,purpose,id)??undefined):undefined;
     if(nativeScope)return readManualAdminCommandScope({purpose,requestId:id,admin:req.admin,nativeScope});
@@ -1570,13 +1515,9 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
        Object.keys(req.query).length!==1||!Number.isSafeInteger(Number(raw)))return 0;
     return Number(raw);
   }
-  const priorClaim=async(db,id,purpose,row)=>{
-    const n=row?.precheck_result_json?.odoo_source_successor;
-    const hash=n?.hash??null;
-    return (await db.query(
-      "SELECT 1 FROM public.audit_events WHERE event_type='owner_opening.m_command_claimed' AND data->>'request_id'=$1 AND data->>'purpose'=$2 AND ($3::text IS NULL OR data->>'source_hash'=$3) LIMIT 1",
-      [String(id),purpose,hash])).rows.length>0;
-  };
+  const priorClaim=async(db,id,purpose)=>(await db.query(
+    "SELECT 1 FROM public.audit_events WHERE event_type='owner_opening.m_command_claimed' AND data->>'request_id'=$1 AND data->>'purpose'=$2 LIMIT 1",
+    [String(id),purpose])).rows.length>0;
   async function readManualTarget(db,id,lock=false){
     const s=ownerQueueScope({market:"US"});
     return (await db.query("SELECT * FROM public.owner_opening_requests WHERE "+s.conditions.join(" AND ")+" AND id=$2"+(lock?" FOR UPDATE":""),[...s.values,id])).rows[0];
@@ -1588,20 +1529,15 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
     try{
       await db.query("BEGIN");
       // Serialize claims for the same request with its existing row lock.
-      const row=await readManualTarget(db,id,true);
-      let receipt;
-      if(canUseAccepted(req,row,purpose))receipt=issueAcceptedNativeCommand(row,{purpose,admin:req.admin});
-      const s=receipt?.commandScope??grant(req,purpose,id);
-      if(purpose==="approve"||purpose==="provision")assertUsOdooSourceNotRevoked(row);
+      const row=await readManualTarget(db,id,true),s=grant(req,purpose,id);
       if(!scopeMatchesRequest(s,row)||!eligibleManualCommand(row,purpose))throw code(409,"MANUAL_COMMAND_NOT_ADMITTED");
       await requireActiveAdminMarket(db,"US");
-      if(await priorClaim(db,id,purpose,row))throw code(409,"MANUAL_COMMAND_READBACK_REQUIRED");
+      if(await priorClaim(db,id,purpose))throw code(409,"MANUAL_COMMAND_READBACK_REQUIRED");
       const actor=getAdminActor(req);
       if(!actor.id)throw code(403,"FORBIDDEN");
-      const event=await writeOwnerOpeningAuditEvent(db,{request:row,eventType:"owner_opening.m_command_claimed",admin:actor,data:{purpose,source_hash:row.precheck_result_json?.odoo_source_proof?.source_hash??null}});
-      if(!event?.id||!await priorClaim(db,id,purpose,row))throw code(409,"MANUAL_COMMAND_CLAIM_UNAVAILABLE");
+      const event=await writeOwnerOpeningAuditEvent(db,{request:row,eventType:"owner_opening.m_command_claimed",admin:actor,data:{purpose}});
+      if(!event?.id||!await priorClaim(db,id,purpose))throw code(409,"MANUAL_COMMAND_CLAIM_UNAVAILABLE");
       await db.query("COMMIT");
-      return receipt;
     }catch(e){try{await db.query("ROLLBACK");}catch{}throw e;}finally{db.release();}
   }
   r.get(base,async(req,res)=>{
@@ -1614,9 +1550,8 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
       const commands={};
       for(const purpose of manualPurposes){
         const s=grant(req,purpose,id);
-        const result=await priorClaim(pool,id,purpose,row)?"READBACK_ONLY":
+        const result=await priorClaim(pool,id,purpose)?"READBACK_ONLY":
           !eligibleManualCommand(row,purpose)?"STATE_NOT_ELIGIBLE":
-          canUseAccepted(req,row,purpose)?"READY":
           !scopeMatchesRequest(s,row)?"NOT_ADMITTED":
           purpose!=="reject"&&!handoff.ready(s)?"WAIT_OPERATOR":"READY";
         commands[purpose]={ready:result==="READY",reason:result};
@@ -1624,27 +1559,33 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
       return res.json({ok:true,contract:"owner_manual_m_v1",request_id:String(id),commands});
     }catch{return reply(res,503,"MANUAL_COMMAND_STATUS_UNAVAILABLE");}
   });
-  async function readNativeDraft(db,exact,fact){
-    const p=exact?.precheck_result_json?.odoo_source_proof;
-    if(!nativeStoredProof(p)||exact.status!=="provisioned"||!exact.provisioned_at||exact.activated_at||
-       p.native_witness_id!==fact?.native_witness_id||p.source_revision!==fact.source_revision||
-       p.source_hash!==fact.source_hash||p.source_partner_id!==fact.source_partner_id||
-       p.odoo_lead_id!==fact.odoo_lead_id||!Number.isSafeInteger(Number(exact.created_owner_id))||
-       Number(exact.created_owner_id)<=0||Number(exact.created_auth_user_id)<=0)
-      throw code(409,"US_ODOO_DRAFT_READBACK_REQUIRED");
-    assertUsOdooSourceNotRevoked(exact);
-    const id=Number(exact.id);
-    const found=(await db.query(
-      "SELECT s.id,s.slug,s.status,u.enabled,(SELECT count(*)::int FROM public.audit_events WHERE event_type='owner_opening.provisioned' AND data->>'request_id'=$3) AS audit FROM public.salons s JOIN public.auth_users u ON u.id=$2 AND u.salon_id=s.id::text AND u.salon_slug=s.slug AND u.role='salon_admin' JOIN public.tenant_market_settings t ON t.salon_id=s.id JOIN public.markets m ON m.id=t.market_id AND m.active AND m.code='US' WHERE s.id=$1",
-      [exact.created_owner_id,exact.created_auth_user_id,String(id)])).rows;
-    const x=found[0],url=exact.links_json?.cabinet_url??exact.provision_result_json?.cabinet_url;
-    if(found.length!==1||x.status!=="draft"||x.enabled!==false||x.audit!==1||typeof x.slug!=="string"||
-       !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(x.slug)||x.slug!==exact.slug_final||
-       url!=="https://app.totemv.com/#/salon/"+x.slug)throw code(409,"US_ODOO_DRAFT_READBACK_REQUIRED");
-    const draft={source_key:exact.source_request_id,partner_id:fact.source_partner_id,lead_id:fact.odoo_lead_id,
-     witness_id:fact.native_witness_id,source_hash:fact.source_hash,revision:fact.source_revision,
-     request_id:id,cabinet_id:Number(x.id),status:"draft",login_enabled:false,url,observed_ms:Date.now()};
-    return {draft,signature:signNativeDraftReceipt(draft,process.env.TOTEM_US_NATIVE_DRAFT_SIGNER_PEM)};
+  async function readNativeDraft(row,receipt){
+    const p=row?.precheck_result_json?.odoo_source_proof;
+    const fact=receipt?.verified?.provenance;
+    if(!isNativeMRuntime()||!receipt?.native||row?.status!=="provisioned"||
+       row.owner_type!=="salon"||!row.provisioned_at||row.activated_at||
+       !p||p.authority_mode!==NATIVE_M_MODE||p.native_witness_id!==fact?.native_witness_id||p.source_revision!==fact.source_revision||p.source_hash!==fact.source_hash)
+      throw code(409,"MANUAL_COMMAND_READBACK_REQUIRED");
+    const db=await pool.connect();
+    try{
+      await db.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const id=Number(row.id);
+      const exact=await readManualTarget(db,id);
+      if(!exact||exact.status!=="provisioned"||exact.activated_at||
+         !scopeMatchesRequest(receipt.commandScope,exact)||
+         String(exact.created_owner_id)!==String(row.created_owner_id)||String(exact.created_auth_user_id)!==String(row.created_auth_user_id))
+        throw code(409,"MANUAL_COMMAND_READBACK_REQUIRED");
+      const found=(await db.query(
+        "SELECT s.id,s.slug,s.status,u.enabled,(SELECT count(*)::int FROM public.audit_events WHERE event_type='owner_opening.provisioned' AND data->>'request_id'=$3) AS audit FROM public.salons s JOIN public.auth_users u ON u.id=$2 WHERE s.id=$1",
+        [exact.created_owner_id,exact.created_auth_user_id,String(id)])).rows;
+      const x=found[0],url=exact.links_json?.cabinet_url??exact.provision_result_json?.cabinet_url;
+      if(found.length!==1||x.status!=="draft"||x.enabled!==false||x.audit!==1||typeof x.slug!=="string"||
+         !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(x.slug)||x.slug!==exact.slug_final||
+         url!=="https://app.totemv.com/#/salon/"+x.slug)throw code(409,"MANUAL_COMMAND_READBACK_REQUIRED");
+      return {source_key:exact.source_request_id,partner_id:fact.source_partner_id,lead_id:fact.odoo_lead_id,
+       witness_id:fact.native_witness_id,source_hash:fact.source_hash,revision:fact.source_revision,
+       request_id:id,cabinet_id:Number(x.id),status:"draft",login_enabled:false,url,observed_ms:Date.now()};
+    }finally{try{await db.query("ROLLBACK");}finally{db.release();}}
   }
   r.post(base+"/prepare",async(req,res)=>{
     res.set("Cache-Control","no-store");
@@ -1658,9 +1599,13 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
       const row=await readManualTarget(pool,id);
       if(!scopeMatchesRequest(s,row))return reply(res,409,"MANUAL_COMMAND_NOT_ADMITTED");
       await requireActiveAdminMarket(pool,"US");
-      if(ctx?.native)return reply(res,403,"MANUAL_COMMAND_NOT_ADMITTED");
+      if(ctx?.native&&purpose==="provision"&&row?.status==="provisioned"){
+        const read=await prepareManualG3RequestReceipt(pool,id,{raw:req.usG3RawBody,purpose,admin,allowCommandScope:true,nativeScope:s});
+        const draft=await readNativeDraft(row,read);
+        return res.json({ok:true,request_id:String(id),purpose,state:"DRAFT_CONFIRMED",draft});
+      }
       if(!eligibleManualCommand(row,purpose))return reply(res,409,"MANUAL_COMMAND_NOT_ADMITTED");
-      if(await priorClaim(pool,id,purpose,row))return reply(res,409,"MANUAL_COMMAND_READBACK_REQUIRED");
+      if(await priorClaim(pool,id,purpose))return reply(res,409,"MANUAL_COMMAND_READBACK_REQUIRED");
       const checked=await prepareManualG3RequestReceipt(pool,id,{raw:req.usG3RawBody,purpose,admin,allowCommandScope:true,nativeScope:ctx?.native?s:undefined});
       if(!identicalCommandScope(checked?.commandScope,s)||!handoff.stage(s,req.usG3RawBody,checked))return reply(res,409,"MANUAL_COMMAND_NOT_READY");
       return res.status(202).json({ok:true,request_id:String(id),purpose,state:"WAIT_HUMAN"});
@@ -1668,28 +1613,23 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
   });
   r.post(base+"/:purpose",async(req,res)=>{
     res.set("Cache-Control","no-store");
-    const id=manualTarget(req),purpose=req.params.purpose,body=req.body;
-    if(!id||!manualPurposes.includes(purpose))return reply(res,403,"MANUAL_COMMAND_NOT_ADMITTED");
-    let s=grant(req,purpose,id);
+    const id=manualTarget(req),purpose=req.params.purpose,s=grant(req,purpose,id),body=req.body;
+    if(!s)return reply(res,403,"MANUAL_COMMAND_NOT_ADMITTED");
     if(!body||typeof body!=="object"||Array.isArray(body))return reply(res,400,"MANUAL_COMMAND_INVALID");
     if(purpose==="reject"){
       const reason=typeof body.reason==="string"?body.reason.trim():"";
       if(Object.keys(body).length!==1||reason.length<3||reason.length>500||/[\x00-\x1f\x7f]/.test(reason))
         return reply(res,400,"OWNER_OPENING_REJECTION_INVALID");
     }else if(Object.keys(body).length!==0)return reply(res,400,"MANUAL_COMMAND_INVALID");
-    const useAccepted=purpose!=="reject"&&canUseAccepted(req,await readManualTarget(pool,id),purpose);
-    if(!s&&!useAccepted)return reply(res,403,"MANUAL_COMMAND_NOT_ADMITTED");
-    const raw=purpose==="reject"||useAccepted?null:handoff.take(s);
-    if(purpose!=="reject"&&!raw&&!useAccepted)return reply(res,409,"MANUAL_COMMAND_NOT_READY");
+    const raw=purpose==="reject"?null:handoff.take(s);
+    if(purpose!=="reject"&&!raw)return reply(res,409,"MANUAL_COMMAND_NOT_READY");
     try{
       if(raw){
         // Validate before claiming. Revalidation also runs inside the existing canonical action.
         if(isNativeMRuntime()&&JSON.parse(raw.toString("utf8"))?.evidence_version==="g3_native_m_postcommit_v1")req[nativeAdmitted]=s;
         await prepareManualG3RequestReceipt(pool,id,{raw,purpose,admin:req.admin,allowCommandScope:true,nativeScope:req[nativeAdmitted]});
       }
-      const accepted=await claimManualCommand(id,purpose,req);
-      if(useAccepted&&!accepted)return reply(res,409,"MANUAL_COMMAND_NOT_ADMITTED");
-      if(accepted)req[acceptedCommand]=accepted;
+      await claimManualCommand(id,purpose,req);
       req[admitted]=true;
       if(raw){req.body=JSON.parse(raw.toString("utf8"));req.usG3RawBody=raw;}
       // Return only an acknowledgement; Browser always proves the state via GET.
@@ -1997,20 +1937,12 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
     const incoming = req.body || {};
     if(isUsOdooIntakeHint(incoming)){
       try{
-        if(incoming.evidence_version==="g3_native_revocation_v1"){
-          const admission=readVerifiedNativeSourceRevocation(req.usG3RawBody,{headers:req.headers,query:req.query});
-          const result=await coordinateVerifiedUsOdooRevocation({pool,...admission,
-            writeAudit:(db,request,source)=>writeOwnerOpeningAuditEvent(db,{request,
-              eventType:"owner_opening.odoo_source_revoked",
-              admin:{id:null,email:null,actor:"system:us_odoo_revocation"},data:{source}})});
-          return res.status(200).json({ok:true,...result});
-        }
         if(incoming.evidence?.purpose==="reconcile"){
-          const result=await readCommittedManualG3Intake({pool,body:incoming,raw:req.usG3RawBody,headers:req.headers,query:req.query,readNativeDraft});
+          const result=await readCommittedManualG3Intake({pool,body:incoming,raw:req.usG3RawBody,headers:req.headers,query:req.query});
           return res.status(200).json({ok:true,...result});
         }
         const result=await registerApprovedUsOdooSalon({pool,body:incoming,raw:req.usG3RawBody,headers:req.headers,
-          query:req.query,createExistingOpeningRequest:createVerifiedUsIntakeRequest,replaceExistingOpeningRequest:replaceVerifiedUsIntakeRequest});
+          query:req.query,createExistingOpeningRequest:createVerifiedUsIntakeRequest});
         return res.status(result.duplicate?200:201).json({ok:true,...result});
       }catch(e){
         const status=[400,401,409,503].includes(e?.status)?e.status:500;
@@ -2397,8 +2329,7 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
 
     let masterReceipt,manualReceipt;
     try{
-      if(req[acceptedCommand])manualReceipt=req[acceptedCommand];
-      else if(hasManualG3Envelope(req.body))manualReceipt=await prepareManualG3RequestReceipt(pool,requestId,{raw:req.usG3RawBody,purpose:"approve",admin:req.admin,allowCommandScope:req[admitted]===true,nativeScope:req[nativeAdmitted]});
+      if(hasManualG3Envelope(req.body))manualReceipt=await prepareManualG3RequestReceipt(pool,requestId,{raw:req.usG3RawBody,purpose:"approve",admin:req.admin,allowCommandScope:req[admitted]===true,nativeScope:req[nativeAdmitted]});
       masterReceipt=await prepareUsImportedMasterReceipt(pool,requestId,{manualReceipt,purpose:"approve",admin:req.admin});
     }
     catch(err){return res.status(resolveProvisionStatus(err)).json({ok:false,error:err.code||"US_MASTER_SOURCE_UNAVAILABLE"});}
@@ -2430,7 +2361,6 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
         });
       }
 
-      assertUsOdooSourceNotRevoked(current);
       // KZ stays inactive and legacy US opening cannot bypass stage-C readiness.
       try {
         if(manualReceipt?.commandScope){
@@ -2576,8 +2506,7 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
     const recovering=req.body?.recovery_decision==="return_to_validated";
     let masterReceipt,manualReceipt;
     try{
-      if(req[acceptedCommand])manualReceipt=req[acceptedCommand];
-      else if(hasManualG3Envelope(req.body))manualReceipt=await prepareManualG3RequestReceipt(pool,requestId,{raw:req.usG3RawBody,purpose:"provision",admin:req.admin,allowCommandScope:req[admitted]===true,nativeScope:req[nativeAdmitted]});
+      if(hasManualG3Envelope(req.body))manualReceipt=await prepareManualG3RequestReceipt(pool,requestId,{raw:req.usG3RawBody,purpose:"provision",admin:req.admin,allowCommandScope:req[admitted]===true,nativeScope:req[nativeAdmitted]});
       if(!recovering)masterReceipt=await prepareUsImportedMasterReceipt(pool,requestId,{manualReceipt,purpose:"provision",admin:req.admin});
     }
     catch(err){return res.status(resolveProvisionStatus(err)).json({ok:false,error:err.code||"US_MASTER_SOURCE_UNAVAILABLE"});}
@@ -2609,7 +2538,6 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
         });
       }
 
-      assertUsOdooSourceNotRevoked(request);
       // KZ stays inactive and legacy US opening cannot bypass stage-C readiness.
       try {
         if(manualReceipt?.commandScope){
@@ -2813,7 +2741,7 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
             },
           });
           if(!auditEvent?.id)throw Object.assign(Error("US_PROVISION_AUDIT_REQUIRED"),{code:"US_PROVISION_AUDIT_REQUIRED",status:409});
-          if(isManualG3Request(request)&&!manualCommandStillFresh(manualReceipt))
+          if(isManualG3Request(request)&&(!manualReceipt||Date.now()-manualReceipt.verified.provenance.observed_end_ms>15000))
             throw Object.assign(Error("US_ODOO_G3_MANUAL_FRESHNESS"),{code:"US_ODOO_G3_MANUAL_FRESHNESS",status:409});
           await usDb.query("COMMIT");
           return res.status(200).json({

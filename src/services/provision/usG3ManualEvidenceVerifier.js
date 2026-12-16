@@ -1,11 +1,10 @@
-import {isNativeMRuntime} from "./authority-policy.mjs";
 // G3 V2: verify dedicated-producer attestation. Native Writer evidence is verified before signing.
 import {createPublicKey,verify,createHash} from "node:crypto";
 import {SUCCESSOR_WIRE} from "./usG3SuccessorPolicy.mjs";
 import {canonicalBytes,parseCanonical,signingBytes,unsignedBody,exact,same,isId,parseEvidence,evidenceVersion,NATIVE_M_WIRE} from "./usG3ManualEvidenceWire.js";
 import {canonicalG3Projection,hashG3Projection,checkLead,checkPartner,checkProjectionLead,buildVerifiedG3Roles,usOdooIntakeEnabled,assertUsOdooIntakeHeader,firstManualG3IntakeScope,firstManualG3IntakeMatches} from "./usApprovedOdooSalonIntake.js";
 import {LEAD_FIELDS,PROFILE_FIELDS} from "../billing/usOdooReadOnlyClient.js";
-import { IDS, MODE, NATIVE_M_MODE, nativeMEnvelopeInWindow, runtimeReleaseAllowed, verifySignedAuthority, nativeOwnerSalonDecision } from "./authority-policy.mjs";
+import { IDS, MODE, NATIVE_M_MODE, nativeMEnvelopeInWindow, runtimeReleaseAllowed, verifySignedAuthority } from "./authority-policy.mjs";
 import {readManualAdminCommandScope,scopeMatchesSource,manualOperatorBindingBytes} from "./usG3ManualAdminCommandScope.mjs";
 const problem=(reason,status=409)=>Object.assign(Error("US_ODOO_G3_MANUAL_"+reason),{code:"US_ODOO_G3_MANUAL_"+reason,status});
 const deny=(reason)=>{throw problem(reason);};
@@ -60,9 +59,8 @@ export async function verifyManualG3Evidence(raw,{purpose,requestId=null,headers
  req(pid&&p.id===pid&&oneLead(e.partner_leads,l)&&oneLead(e.lead_repeat,l)&&same(exact(e.partner_repeat,PROFILE_FIELDS),p),"REPEAT");
  checkLead(l,b._id,pid);checkPartner(p,pid,l);
  // Dedicated producer attests the actual Reader/Writer and the scoped Reviewer.
- const owner=native&&nativeOwnerSalonDecision(e), reviewer=owner?2:IDS.reviewer;
- const d=canonicalG3Projection(p,{reviewerIds:[reviewer],now:a,env,verifiedNativeOwnerSalon:owner,distinctContact:sourceRead||Boolean(commandScope),successorEvidence:b.evidence_version===SUCCESSOR_WIRE||native&&e.native_committed.revision==="2"?e:null}),h=hashG3Projection(d);
- req(d.approved_by_id===reviewer,"APPROVER");
+ const d=canonicalG3Projection(p,{reviewerIds:[IDS.reviewer],now:a,env,distinctContact:sourceRead||Boolean(commandScope),successorEvidence:b.evidence_version===SUCCESSOR_WIRE||native&&e.native_committed.revision==="2"?e:null}),h=hashG3Projection(d);
+ req(d.approved_by_id===IDS.reviewer,"APPROVER");
  if(sourceRead&&!native)req(d.partner_id===scope.partnerId&&b._id===scope.leadId&&h===scope.sourceHash,"FIRST_SOURCE_HASH");
  if(native)req(h===e.native_committed.source_hash&&e.native_committed.revision===d.revision,"NATIVE_SOURCE_HASH");
  const w=exact(e.witness,W),wr=exact(e.witness_repeat,W);
@@ -90,8 +88,7 @@ export async function verifyManualG3Evidence(raw,{purpose,requestId=null,headers
  if(native&&!nativeMEnvelopeInWindow(b,purpose,env,done))throw problem("ADDRESS_WINDOW_HOLD");
  const roles=buildVerifiedG3Roles({leadId:b._id,partner:pid,lead:l,p,d,h,target,targetSeal,geo});
  if(commandScope)req(roles.length===1&&roles[0].proof.owner_type==="salon"&&scopeMatchesSource(commandScope,roles[0].provenance),"COMMAND_SCOPE");
- const lineage=native&&typeof e.native_committed?.replaces_source_hash==="string"?{replaces_source_hash:e.native_committed.replaces_source_hash}:{};
- const attestation=Object.freeze({...lineage,authority_mode:native?NATIVE_M_MODE:MODE,authority_kid:b.kid,...(native?{native_witness_id:e.native_committed.witness_id}:{}),evidence_digest:createHash("sha256").update(canonicalBytes(b)).digest("hex"),observed_start_ms:a,observed_end_ms:z,purpose,request_id:requestId});
+ const attestation=Object.freeze({authority_mode:native?NATIVE_M_MODE:MODE,authority_kid:b.kid,...(native?{native_witness_id:e.native_committed.witness_id}:{}),evidence_digest:createHash("sha256").update(canonicalBytes(b)).digest("hex"),observed_start_ms:a,observed_end_ms:z,purpose,request_id:requestId});
  return Object.freeze(roles.map(r=>Object.freeze({...r,
    ...((sourceRead||commandScope)&&r.proof.owner_type==="salon"?{businessContact:Object.freeze({phone:d.business_phone})}:{}),
    provenance:Object.freeze({...r.provenance,...attestation})})));
@@ -104,27 +101,4 @@ export function assertManualOperatorBinding({scope,raw,kid,signature,env=process
  const {key}=signedKey(env,kid);
  req(sig.length===64&&sig.toString("base64url")===signature&&
    verify(null,manualOperatorBindingBytes(scope,raw),key,sig),"OPERATOR_BINDING");
-}
-
-export function readVerifiedNativeSourceRevocation(raw,{headers,query,env=process.env,now=Date.now}={}){
- const b=parseCanonical(raw),u=unsignedBody(b);
- const e=exact(b.evidence,["purpose","request_id","installation","company_id","website_id","team_id","actor_uid","revoker_uid","lead_id","partner_id","source_key","witness_id","revision","source_hash","observed_ms"]);
- const assertFresh=()=>{
-   const t=now();
-   req(isNativeMRuntime(env,t)&&isId(t)&&isId(e.observed_ms)&&e.observed_ms<=t&&t-e.observed_ms<15000,"REVOCATION_FRESHNESS");
- };
- assertFresh();
- assertUsOdooIntakeHeader(headers,query,env);
- req(b.evidence_version==="g3_native_revocation_v1"&&b._model==="crm.lead"&&b.market_code==="US"&&
-  (e.purpose==="revoke"||e.purpose==="revoke_reconcile")&&e.request_id===null&&e.installation==="totem-platform"&&
-  e.company_id===4&&e.website_id===5&&e.team_id===8&&e.actor_uid===null&&
-  [e.revoker_uid,e.partner_id,e.lead_id,e.witness_id].every(isId)&&e.revoker_uid>2&&e.lead_id===b._id&&
-  e.source_key==="odoo-us-partner-"+e.partner_id&&["1","2"].includes(e.revision)&&
-  typeof e.source_hash==="string"&&/^[a-f0-9]{64}$/.test(e.source_hash),"REVOCATION_SCOPE");
- req(typeof b.signature==="string"&&/^[A-Za-z0-9_-]{86}$/.test(b.signature),"REVOCATION_SIGNATURE");
- const sig=Buffer.from(b.signature,"base64url"),{key}=signedKey(env,b.kid);
- req(sig.length===64&&sig.toString("base64url")===b.signature&&
-     verify(null,Buffer.concat([Buffer.from("TOTEM-US-G3-NATIVE-REVOCATION-V1 "),canonicalBytes(u)]),key,sig),"REVOCATION_SIGNATURE");
- const facts=Object.freeze(Object.fromEntries(["source_key","partner_id","lead_id","witness_id","revision","source_hash","revoker_uid"].map(k=>[k,e[k]])));
- return Object.freeze({facts:Object.freeze({...facts,authority_kid:b.kid}),reconcileOnly:e.purpose==="revoke_reconcile",assertFresh});
 }

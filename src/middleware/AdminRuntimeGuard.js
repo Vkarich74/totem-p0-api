@@ -1,4 +1,3 @@
-import {isNativeMRuntime as isNativeRevocationRuntime} from "../services/provision/authority-policy.mjs";
 import {readManualOperatorScope} from "../services/provision/usG3ManualAdminCommandScope.mjs";
 import {assertManualOperatorBinding} from "../services/provision/usG3ManualEvidenceVerifier.js";
 import {isVerifiedSessionClaim} from "../auth/verifiedSessionContract.js";
@@ -128,13 +127,6 @@ export default async function AdminRuntimeGuard(req, res, next) {
   if (requestPath.endsWith("/internal/admin/open-owner/odoo-intake")) {
     if(isUsOdooIntakeHint(req.body)){
       const manual=["evidence_version","evidence","kid","signature"].some(k=>Object.hasOwn(req.body??{},k));
-      if(req.body?.evidence_version==="g3_native_revocation_v1"){
-        if(req.method!=="POST"||!isNativeRevocationRuntime()||!["revoke","revoke_reconcile"].includes(req.body?.evidence?.purpose))
-          return res.status(409).json({ok:false,error:"ADMIN_US_ODOO_INTAKE_HOLD"});
-        try{ assertUsOdooIntakeHeader(req.headers,req.query); }
-        catch { return res.status(401).json({ok:false,error:"UNAUTHORIZED"}); }
-        return next();
-      }
       const purpose=req.body?.evidence?.purpose==="reconcile"?"reconcile":"intake";
       if(req.method!=="POST"||(manual?(!isNativeMIntakeCandidate(req.body,process.env,purpose)&&!firstManualG3IntakeMatches(req.body,process.env,purpose)):!usOdooIntakeEnabled()))
         return res.status(409).json({ok:false,error:"ADMIN_US_ODOO_INTAKE_HOLD"});

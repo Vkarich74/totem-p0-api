@@ -40,16 +40,10 @@ export function sourceRevisionAllowed(rev,pid,env=process.env) {
 export function effectiveSuccessorDecision(e,env=process.env) {
  if(!e?.successor&&!e?.successor_repeat)return null;
  const x=e.successor,y=e.successor_repeat,p=e.partner,l=e.lead;
- const replacement=e.native_committed?.replaces_source_hash;
- const eventKeys=replacement?[...EK,"replaces_source_hash","replacement_state_code","prior_receipts_sha256","prior_revocation_sha256"]:EK;
-
  if(!exact(x,["seal","decision"])||!exact(y,["seal","decision"])||
-    !exact(x.seal,PK)||!exact(y.seal,PK)||!exact(x.decision,eventKeys)||!exact(y.decision,eventKeys)||
+    !exact(x.seal,PK)||!exact(y.seal,PK)||!exact(x.decision,EK)||!exact(y.decision,EK)||
     canonical(x.seal)!==canonical(y.seal)||canonical(x.decision)!==canonical(y.decision))return null;
  const old=x.seal,d=x.decision;
- if(replacement&&(!hash(replacement)||d.replaces_source_hash!==replacement||
-    !hash(d.prior_receipts_sha256)||!hash(d.prior_revocation_sha256)||
-    typeof d.replacement_state_code!=="string"||!/^[A-Z]{2}$/.test(d.replacement_state_code)))return null;
  const native=e.native_committed?.method==="action1185_server_postcommit"&&e.native_committed.revision==="2"&&
    Number.isSafeInteger(p?.id)&&p.id>0;
  if((!native&&!sourceRevisionAllowed("2",p?.id,env))||l?.x_totem_us_source_revision!=="2"||e.target!==null||

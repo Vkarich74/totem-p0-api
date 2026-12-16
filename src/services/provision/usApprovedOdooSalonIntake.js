@@ -2,10 +2,10 @@ import {SUCCESSOR_WIRE,sourceRevisionAllowed,effectiveSuccessorDecision} from ".
 // G3 candidate: sealed Odoo company4/site5 intake only. No payment, activation, provision or email grant.
 import {timingSafeEqual,createHash} from "node:crypto";
 import {createUsOdooApprovedSourceClient} from "../billing/usOdooReadOnlyClient.js";
-import {assertUsOdooSourceNotRevoked, assertUsOdooIntakeSourceNotRevoked, registerVerifiedUsOdooSources} from "./usOdooSourceRegistration.js";
+import {registerVerifiedUsOdooSources} from "./usOdooSourceRegistration.js";
 import {validG3ApproverId} from "./usOdooG3SealProof.js";
 
-import { IDS, NATIVE_M_MODE, nativeMEnvelopeInWindow, isNativeMRuntime } from "./authority-policy.mjs";
+import { IDS, NATIVE_M_MODE, nativeMEnvelopeInWindow } from "./authority-policy.mjs";
 import { NATIVE_M_WIRE } from "./usG3ManualEvidenceWire.js";
 export function isNativeMIntakeCandidate(body,env=process.env,purpose="intake",now=Date.now()){
  return ["intake","reconcile"].includes(purpose)&&body?.evidence_version===NATIVE_M_WIRE&&
@@ -138,14 +138,13 @@ const approvedAt=v=>{
  if(iso.slice(0,19).replace("T"," ")!==v)fail("APPROVAL_TIME");
  return iso.slice(0,19)+"Z";
 };
-export function canonicalG3Projection(p,{reviewerIds,now=Date.now(),env=process.env,distinctContact=false,successorEvidence=null,verifiedNativeOwnerSalon=false}={}){
+export function canonicalG3Projection(p,{reviewerIds,now=Date.now(),env=process.env,distinctContact=false,successorEvidence=null}={}){
  if(!p||!id(p.id)||p.active!==true||relation(p.company_id)!==4||relation(p.website_id)!==5||
  p.x_totem_us_profile_status!=="approved"||p.x_totem_us_approval_revision!=="1")fail("SOURCE_SCOPE");
  const successor=successorEvidence?.partner===p?effectiveSuccessorDecision(successorEvidence,env):null;
  if(successorEvidence&&!successor)fail("SUCCESSOR");
  const reviewer=successor?successor.decision_author:relation(p.x_totem_us_approved_by_id);
- const owner=verifiedNativeOwnerSalon===true&&isNativeMRuntime(env,now)&&reviewer===2&&!successor&&distinctContact===true&&p.x_totem_us_account_kind==="salon";
- if((!owner&&!validG3ApproverId(reviewer,env))||!Array.isArray(reviewerIds)||!reviewerIds.includes(reviewer))fail("REVIEWER");
+ if(!validG3ApproverId(reviewer,env)||!Array.isArray(reviewerIds)||!reviewerIds.includes(reviewer))fail("REVIEWER");
  const at=successor?successor.decision_at_utc:approvedAt(p.x_totem_us_approved_at);
  const parentAt=successor?approvedAt(p.x_totem_us_approved_at):at;
  if(!Number.isFinite(now)||Date.parse(at)>now||!Number.isFinite(stamp(p.write_date))||Date.parse(parentAt)>stamp(p.write_date))fail("APPROVAL_TIME");
@@ -159,7 +158,7 @@ export function canonicalG3Projection(p,{reviewerIds,now=Date.now(),env=process.
  target_salon_partner_id:rel(p.x_totem_us_master_salon_id),target_salon_slug:text(p.x_totem_us_approved_salon_slug),
  business_name:text(p.x_totem_us_business_name),business_phone:text(p.x_totem_us_business_phone),
  business_street:text(p.x_totem_us_business_street),business_city:text(p.x_totem_us_business_city),
- business_state_id:rel(p.x_totem_us_business_state_id),business_state_code:text(successor?.replacement_state_code??p.x_totem_us_approved_state_code),
+ business_state_id:rel(p.x_totem_us_business_state_id),business_state_code:text(p.x_totem_us_approved_state_code),
  business_zip:text(p.x_totem_us_business_zip),business_country:mode==="existing_salon"?null:"US",
  business_slug:text(p.x_totem_us_business_slug),business_description:text(p.x_totem_us_business_description),
  business_website:text(p.x_totem_us_business_website)};
@@ -286,7 +285,7 @@ export function createG3TargetGeoReader(db){
  };
 }
 export async function registerApprovedUsOdooSalon({pool,body,raw,headers,query,
- env=process.env,createClient=createUsOdooApprovedSourceClient,createExistingOpeningRequest,replaceExistingOpeningRequest,readVerifiedTargetGeo}={}){
+ env=process.env,createClient=createUsOdooApprovedSourceClient,createExistingOpeningRequest,readVerifiedTargetGeo}={}){
  const manual=["evidence_version","evidence","kid","signature"].some(k=>Object.hasOwn(body??{},k));
  // General release stays HOLD; scoped intake never enables the ID-only reader.
  const native=isNativeMIntakeCandidate(body,env);
@@ -327,26 +326,9 @@ export async function registerApprovedUsOdooSalon({pool,body,raw,headers,query,
    },
    createExistingOpeningRequest:async(db,proof)=>{
     assertFresh();
-    if(verified.some(v=>v.provenance.replaces_source_hash))
-     throw problem("US_ODOO_SUCCESSOR_EXISTING_REQUEST_REQUIRED");
-   const result=await createExistingOpeningRequest(db,verified.find(v=>v.proof.owner_type===proof.owner_type),proof);
+    const result=await createExistingOpeningRequest(db,verified.find(v=>v.proof.owner_type===proof.owner_type),proof);
     assertFresh();return result;
    },
-   replaceExisting: native ? async (db,prior,proof)=>{
-    const v=verified.find(v=>v.proof.owner_type===proof.owner_type);
-    if(!v?.provenance.replaces_source_hash||prior.precheck_result_json?.odoo_source_proof?.source_revision===v.provenance.source_revision)
-      return null;
-    assertFresh();
-    if(typeof replaceExistingOpeningRequest!=="function")throw problem("US_ODOO_SUCCESSOR_GATE_UNAVAILABLE");
-    const row=await replaceExistingOpeningRequest(db,prior,v,proof);
-    assertFresh();return row;
-   } : null,
-   assertAdmissibleSource: native ? async (db,source)=>{
-    assertFresh();
-    if(verified.some(v=>v.provenance.source_revision!==verified[0].provenance.source_revision))
-      fail("MANUAL_REVOCATION_REVISION");
-    await assertUsOdooIntakeSourceNotRevoked(db,source.source_request_id,verified[0].provenance.source_revision);
-   } : null,
    beforeCommit:assertFresh,
  });
  if(results.length===1)return results[0];
@@ -357,7 +339,6 @@ export async function registerApprovedUsOdooSalon({pool,body,raw,headers,query,
 // G3-06: signed reconciliation can only observe an already committed first intake.
 // This purpose is distinct from intake and has no creation callback or fallback.
 function assertSameG3CommittedSource(existing,v){
-  assertUsOdooSourceNotRevoked(existing);
  const saved=existing?.precheck_result_json?.odoo_source_proof;
  const contact=existing?.precheck_result_json?.odoo_business_contact;
  const expectedContact=v?.businessContact;
@@ -366,15 +347,14 @@ function assertSameG3CommittedSource(existing,v){
     expectedContact.phone!==v.intake.phone))
   throw problem("US_ODOO_EXISTING_SOURCE_REVIEW_REQUIRED");
  if(!saved||!v?.provenance||
-         (saved.replaces_source_hash??null)!==(v.provenance.replaces_source_hash??null)||
-   (saved.authority_mode??null)!==(v.provenance.authority_mode??null)||(saved.authority_kid??null)!==(v.provenance.authority_kid??null)||(saved.native_witness_id??null)!==(v.provenance.native_witness_id??null)||saved.odoo_lead_id!==v.provenance.odoo_lead_id||saved.source_request_id!==v.proof.source_request_id||
+    (saved.authority_mode??null)!==(v.provenance.authority_mode??null)||(saved.authority_kid??null)!==(v.provenance.authority_kid??null)||saved.odoo_lead_id!==v.provenance.odoo_lead_id||saved.source_request_id!==v.proof.source_request_id||
     (saved.entry_mode??"salon")!==v.provenance.entry_mode||(saved.role_set??"salon")!==v.provenance.role_set||
     (saved.target_salon_partner_id??null)!==v.provenance.target_salon_partner_id||
     (saved.target_salon_slug??null)!==v.provenance.target_salon_slug||
     ["source_schema","source_revision","source_hash","source_approved_at","source_approved_by_id","source_external_id","target_source_revision","target_source_hash","parent_approval_sha256","independent_decision_sha256"].some(k=>saved[k]!==v.provenance[k]))
   throw problem("US_ODOO_EXISTING_SOURCE_REVIEW_REQUIRED");
 }
-export async function readCommittedManualG3Intake({pool,body,raw,headers,query,env=process.env,readNativeDraft}={}){
+export async function readCommittedManualG3Intake({pool,body,raw,headers,query,env=process.env}={}){
  const native=isNativeMIntakeCandidate(body,env,"reconcile");
  if(!native&&!firstManualG3IntakeMatches(body,env,"reconcile"))throw problem("ADMIN_US_ODOO_INTAKE_HOLD");
  assertUsOdooIntakeHeader(headers,query,env);
@@ -396,19 +376,9 @@ export async function readCommittedManualG3Intake({pool,body,raw,headers,query,e
   }
   if(!verified.length||verified.some(v=>v.provenance.odoo_lead_id!==scope.leadId||v.provenance.source_hash!==scope.sourceHash||v.proof.partner_id!==scope.partnerId))unresolved();
   const rows=(await db.query(
-   "SELECT * FROM public.owner_opening_requests WHERE source_namespace='odoo_online' AND source_company_id=4 AND source_website_id=5 AND (source_request_id=$1 OR source_partner_id=$2) LIMIT 3",
+   "SELECT id,owner_type,status,source_partner_id,source_request_id,moderation_case_id,created_owner_id,created_auth_user_id,precheck_result_json FROM public.owner_opening_requests WHERE source_namespace='odoo_online' AND source_company_id=4 AND source_website_id=5 AND (source_request_id=$1 OR source_partner_id=$2) LIMIT 3",
    [sourceKey(scope.partnerId),scope.partnerId])).rows;
   if(rows.length!==verified.length)unresolved();
-  if(native&&rows.length===1&&rows[0].owner_type==="salon"&&rows[0].status==="provisioned"){
-    const row=rows[0],v=verified[0];
-    if(typeof readNativeDraft!=="function"||row.source_request_id!==sourceKey(scope.partnerId)||
-       Number(row.source_partner_id)!==scope.partnerId||v.proof.owner_type!=="salon")unresolved();
-    assertSameG3CommittedSource(row,v);
-    const signed=await readNativeDraft(db,row,v.provenance);
-    if(Date.now()-v.provenance.observed_end_ms>15000)unresolved();
-    await db.query("COMMIT");
-    return {outcome:"DRAFT_CONFIRMED",retryAllowed:false,...signed};
-  }
   const requests=verified.map(v=>{
    const candidates=rows.filter(r=>r.owner_type===v.proof.owner_type);
    if(candidates.length!==1)unresolved();

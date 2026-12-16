@@ -6,7 +6,7 @@ import {createG3TargetGeoReader,usOdooIntakeEnabled} from "./usApprovedOdooSalon
 import {sameG3Seal} from "./usOdooG3SealProof.js";
 import {US_COUNTRY_PACK} from "../../market-context/country-packs/US.js";
 import {normalizeContactPhone} from "../contactPhone.js";
-import { MODE, NATIVE_M_MODE, nativeStoredProof } from "./authority-policy.mjs";
+import { MODE, NATIVE_M_MODE } from "./authority-policy.mjs";
 import {readManualAdminCommandScope,scopeMatchesRequest,identicalCommandScope} from "./usG3ManualAdminCommandScope.mjs";
 const LEGACY_MODE="owner_admin_attested_readback_v2";
 const receipts=new WeakSet();
@@ -89,51 +89,8 @@ export async function prepareManualG3RequestReceipt(db,requestId,{raw,purpose,ad
  const receipt=Object.freeze({requestId,adminId:id(admin.user_id),sessionId:String(admin.session_id),purpose,verified:v,commandScope,native: v.provenance.authority_mode===NATIVE_M_MODE,at:Date.now()});
  receipts.add(receipt);return receipt;
 }
-// Separate in-process authorization for an already verified intake. Never mint
-// a new Odoo attestation, or take the original evidence time from a browser.
-const acceptedReceipts=new WeakSet();
-const acceptedState=r=>JSON.stringify([r.name,r.slug_requested,r.slug_final,r.email,r.phone_raw,
- r.phone_normalized,r.city,r.address,r.description,r.specialization,r.work_mode,r.salon_slug,
- r.precheck_result_json?.normalized,r.precheck_result_json?.odoo_source_proof,
- r.precheck_result_json?.odoo_business_contact,r.precheck_result_json?.odoo_source_successor]);
-function acceptedFacts(r,env){
- const p=proof(r),j=r?.precheck_result_json;
- if(!nativeStoredProof(p,env)||p.purpose!=="intake"||p.request_id!==null||
-   r.source_request_id!==p.source_request_id||j?.odoo_source_revocation!=null||
-   (p.source_revision==="2"&&(!isValidSuccessorSeal(p)||
-    j.odoo_source_successor?.revision!=="2"||j.odoo_source_successor.hash!==p.source_hash)))fail();
- const contact=readStoredManualSalonContact(r);
- if(!contact)fail();
- return {p,contact};
-}
-export function issueAcceptedNativeCommand(r,{purpose,admin,env=process.env}={}){
- if(!["approve","provision"].includes(purpose)||!eligibleStatus(purpose,r?.status)||!id(r?.id))fail();
- const {p,contact}=acceptedFacts(r,env);
- const at=Date.now();
- const commandScope=readManualAdminCommandScope({purpose,requestId:id(r.id),admin,env,nativeScope:{
-   requestId:id(r.id),purpose,adminId:id(admin?.user_id),sessionId:String(admin?.session_id??""),
-   partnerId:p.source_partner_id,leadId:p.odoo_lead_id,revision:p.source_revision,sourceHash:p.source_hash,
-   expiresAt:at+15000}});
- if(!commandScope||!scopeMatchesRequest(commandScope,r,env))fail();
- const receipt=Object.freeze({requestId:id(r.id),adminId:id(admin.user_id),sessionId:String(admin.session_id),
-   purpose,commandScope,native:true,at,state:acceptedState(r),
-   verified:Object.freeze({provenance:Object.freeze({...p}),businessContact:Object.freeze({phone:contact.business})})});
- acceptedReceipts.add(receipt);
- return receipt;
-}
-export function manualCommandStillFresh(receipt,now=Date.now()){
- return Boolean(receipt && (acceptedReceipts.has(receipt)?now>=receipt.at&&now<receipt.commandScope.expiresAt:
-   receipts.has(receipt)&&now-receipt.verified.provenance.observed_end_ms<=15000));
-}
 export function assertManualG3RequestReceipt(r,receipt,{purpose,admin,env=process.env,canonicalProvision=false}={}){
  const currentScope=receipt?.commandScope?readManualAdminCommandScope({purpose,requestId:id(r?.id),admin,nativeScope:receipt.native?receipt.commandScope:undefined,env}):null;
- if(acceptedReceipts.has(receipt)){
-   acceptedFacts(r,env);
-   if(!identicalCommandScope(currentScope,receipt.commandScope)||!scopeMatchesRequest(currentScope,r,env)||
-     receipt.purpose!==purpose||!eligibleStatus(purpose,r.status,canonicalProvision)||
-     !manualCommandStillFresh(receipt)||receipt.state!==acceptedState(r))fail();
-   return true;
- }
  const scoped=!!receipt&&receipts.has(receipt)&&identicalCommandScope(currentScope,receipt.commandScope)&&scopeMatchesRequest(currentScope,r);
  if(!scoped)assertUsOdooDispatchHold(r,env);
  if(!isManualG3Request(r)){if(receipt)fail();return false;}
