@@ -5,78 +5,66 @@ export const RELEASE_ADMITTED = false;
 export const IDS = Object.freeze({reader:32, writer:33, reviewer:6, reviewerGroup:107, company:4, site:5, team:8});
 export const MODE = 'reader_writer_reviewer_attested_readback_v2';
 export const NATIVE_M_MODE = 'odoo_server_committed_m_v1';
-// One optional service-level value, injected by protected deployment configuration.
-// This module never takes an address, key or deployment scope from request data.
-const NATIVE_WINDOW_PARAM="TOTEM_US_ODOO_M_ADDRESS_GRANT";
-const NATIVE_DIRECTIONS=Object.freeze(["intake","reconcile","approve","provision"]);
-const NATIVE_WINDOW_FIELDS=Object.freeze(["source_key","partner_id","lead_id","company_id","website_id","team_id","revision","witness_id","source_hash","kid","pin","not_before_ms","expires_at_ms","purposes"]);
-function nativeMWindow(env,t){
- const raw=env[NATIVE_WINDOW_PARAM];
- if(typeof raw!=="string"||raw.length===0||raw.length>2048||!Number.isSafeInteger(t))return null;
- let g;
- try{g=JSON.parse(raw);}catch{return null;}
- if(!g||Object.getPrototypeOf(g)!==Object.prototype||!exactKeys(g,NATIVE_WINDOW_FIELDS)||
-    g.company_id!==IDS.company||g.website_id!==IDS.site||g.team_id!==IDS.team||
-    ![g.partner_id,g.lead_id,g.witness_id,g.not_before_ms,g.expires_at_ms].every(safeId)||
-    g.source_key!=="odoo-us-partner-"+g.partner_id||!["1","2"].includes(g.revision)||!sha(g.source_hash)||
-    !stringKid(g.kid)||!sha(g.pin)||g.kid!==env.TOTEM_US_ODOO_G3_MANUAL_EVIDENCE_KID||
-    g.pin!==env.TOTEM_US_ODOO_G3_MANUAL_EVIDENCE_SPKI_SHA256||
-    !Array.isArray(g.purposes)||g.purposes.length===0||g.purposes.length>NATIVE_DIRECTIONS.length||
-    new Set(g.purposes).size!==g.purposes.length||g.purposes.some(p=>!NATIVE_DIRECTIONS.includes(p))||
-    g.expires_at_ms<=g.not_before_ms||g.expires_at_ms-g.not_before_ms>2700000||
-    t<g.not_before_ms||t>=g.expires_at_ms||
-    env.TOTEM_US_ADMIN_MANUAL_ACTIVATION==="true"||env.TOTEM_US_ODOO_INTAKE_ENABLED==="true"||
-    env.TOTEM_US_ODOO_INTAKE_RELEASE_APPROVED==="true"||
-    env.TOTEM_US_ODOO_G3_FIRST_INTAKE_SCOPE||env.TOTEM_US_ODOO_M_COMMAND_SCOPE)return null;
- return Object.freeze({...g,purposes:Object.freeze(g.purposes)});
-}
+// Server deployment release only. Authentication and address checks still occur on every operation.
+const purposes=Object.freeze(["intake","reconcile","approve","provision"]);
+const commandPurpose=p=>p==="approve"||p==="provision";
+const revision=v=>v==="1"||v==="2";
+const observation=(a,z,t)=>[a,z,t].every(safeId)&&a<=z&&z<=t&&t-a<=15000;
 export function isNativeMRuntime(env=process.env,now=Date.now()){
- return nativeMWindow(env,now)!==null;
+ return safeId(now)&&env.TOTEM_US_ODOO_NATIVE_RELEASE==="true"&&
+   stringKid(env.TOTEM_US_ODOO_G3_MANUAL_EVIDENCE_KID)&&sha(env.TOTEM_US_ODOO_G3_MANUAL_EVIDENCE_SPKI_SHA256)&&
+   typeof env.TOTEM_US_ODOO_G3_MANUAL_EVIDENCE_PUBLIC_KEY_PEM==="string"&&
+   env.TOTEM_US_ADMIN_MANUAL_ACTIVATION!=="true"&&env.TOTEM_US_ODOO_INTAKE_ENABLED!=="true"&&
+   env.TOTEM_US_ODOO_INTAKE_RELEASE_APPROVED!=="true"&&env.TOTEM_US_ODOO_M_COMMAND_RELEASE!=="true"&&
+   !env.TOTEM_US_ODOO_G3_FIRST_INTAKE_SCOPE&&!env.TOTEM_US_ODOO_M_COMMAND_SCOPE&&!env.TOTEM_US_ODOO_M_ADDRESS_GRANT;
 }
-function nativePurposeWindow(purpose,env,now){
- const g=nativeMWindow(env,now);
- return g?.purposes.includes(purpose)?g:null;
-}
+// A shape check, not authorization. Registration still requires the verified signature,
+// canonical source hash, both committed reads and the existing evidence verifier.
 export function nativeMEnvelopeInWindow(body,purpose,env=process.env,now=Date.now()){
- const g=nativePurposeWindow(purpose,env,now),e=body?.evidence,l=e?.lead,n=e?.native_committed;
- if(!g)return false;
- return body?._model==="crm.lead"&&body.market_code==="US"&&body._id===g.lead_id&&body.kid===g.kid&&
-   e?.purpose===purpose&&e.installation==="totem-platform"&&e.company_id===g.company_id&&
-   e.website_id===g.website_id&&e.team_id===g.team_id&&e.actor_uid===null&&
-   e.partner?.id===g.partner_id&&e.partner.x_totem_us_account_kind==="salon"&&
-   l?.id===g.lead_id&&relation(l.company_id)===g.company_id&&relation(l.team_id)===g.team_id&&
-   relation(l.x_totem_us_source_partner_id)===g.partner_id&&l.x_totem_us_website_id===g.website_id&&
-   l.x_totem_us_source_key===g.source_key&&l.x_totem_us_source_revision===g.revision&&
-   l.x_totem_us_source_hash===g.source_hash&&n?.witness_id===g.witness_id&&n.revision===g.revision&&
-   n.source_hash===g.source_hash&&
-   (purpose==="intake"||purpose==="reconcile"?e.request_id===null:safeId(e.request_id))&&
-   Number.isSafeInteger(e.observed_start_ms)&&Number.isSafeInteger(e.observed_end_ms)&&
-   e.observed_start_ms>=g.not_before_ms&&e.observed_end_ms<g.expires_at_ms;
+ const e=body?.evidence,l=e?.lead,n=e?.native_committed,p=e?.partner;
+ return isNativeMRuntime(env,now)&&purposes.includes(purpose)&&body?._model==="crm.lead"&&
+   body.market_code==="US"&&body.kid===env.TOTEM_US_ODOO_G3_MANUAL_EVIDENCE_KID&&
+   e?.purpose===purpose&&e.installation==="totem-platform"&&e.company_id===IDS.company&&
+   e.website_id===IDS.site&&e.team_id===IDS.team&&e.actor_uid===null&&
+   safeId(p?.id)&&p.x_totem_us_account_kind==="salon"&&l?.id===body._id&&safeId(l?.id)&&
+   relation(l.company_id)===IDS.company&&relation(l.team_id)===IDS.team&&relation(l.stage_id)===82&&
+   relation(l.x_totem_us_source_partner_id)===p.id&&l.x_totem_us_website_id===IDS.site&&
+   l.x_totem_us_source_key==="odoo-us-partner-"+p.id&&revision(l.x_totem_us_source_revision)&&
+   sha(l.x_totem_us_source_hash)&&safeId(n?.witness_id)&&n.method==="action1185_server_postcommit"&&
+   n.revision===l.x_totem_us_source_revision&&n.source_hash===l.x_totem_us_source_hash&&
+   (commandPurpose(purpose)?safeId(e.request_id):e.request_id===null)&&
+   observation(e.observed_start_ms,e.observed_end_ms,now);
+}
+// For server-generated, previously verified provenance; never consume request JSON here.
+export function nativeStoredProof(p,env=process.env,now=Date.now()){
+ return Boolean(isNativeMRuntime(env,now)&&p?.source==="odoo_us_approved_profile_v1"&&
+   p.authority_mode===NATIVE_M_MODE&&p.authority_kid===env.TOTEM_US_ODOO_G3_MANUAL_EVIDENCE_KID&&
+   safeId(p.source_partner_id)&&safeId(p.odoo_lead_id)&&safeId(p.native_witness_id)&&
+   p.source_request_id==="odoo-us-partner-"+p.source_partner_id&&p.source_stage_id===82&&
+   p.source_external_id==="totem_us_bridge.company4_site5_partner_"+p.source_partner_id&&
+   p.entry_mode==="salon"&&p.role_set==="salon"&&revision(p.source_revision)&&sha(p.source_hash)&&
+   sha(p.evidence_digest));
 }
 export function nativeMProvenanceInWindow(p,proof,purpose,env=process.env,now=Date.now()){
- const g=nativePurposeWindow(purpose,env,now);
- if(!g)return false;
- return p?.authority_mode===NATIVE_M_MODE&&p.authority_kid===g.kid&&p.purpose===purpose&&
-   p.source_request_id===g.source_key&&p.source_partner_id===g.partner_id&&p.odoo_lead_id===g.lead_id&&
-   p.native_witness_id===g.witness_id&&p.source_revision===g.revision&&p.source_hash===g.source_hash&&
-   proof?.source_request_id===g.source_key&&proof.source_partner_id===g.partner_id&&
-   proof.source_company_id===g.company_id&&proof.source_website_id===g.website_id&&
-   proof.owner_type==="salon"&&(purpose==="intake"||purpose==="reconcile"?p.request_id===null:safeId(p.request_id));
+ return nativeStoredProof(p,env,now)&&purposes.includes(purpose)&&p.purpose===purpose&&
+   proof?.source_request_id===p.source_request_id&&proof.source_partner_id===p.source_partner_id&&
+   proof.source_company_id===IDS.company&&proof.source_website_id===IDS.site&&proof.owner_type==="salon"&&
+   (commandPurpose(purpose)?safeId(p.request_id):p.request_id===null)&&
+   observation(p.observed_start_ms,p.observed_end_ms,now);
 }
 export function nativeMCommandInWindow(scope,env=process.env,now=Date.now()){
- const g=nativePurposeWindow(scope?.purpose,env,now);
- return Boolean(g&&["approve","provision"].includes(scope?.purpose)&&
-    scope.partnerId===g.partner_id&&scope.leadId===g.lead_id&&scope.revision===g.revision&&
-    scope.sourceHash===g.source_hash&&safeId(scope.requestId)&&Number.isSafeInteger(scope.expiresAt)&&
-    scope.expiresAt>now&&scope.expiresAt<=g.expires_at_ms);
+ return Boolean(isNativeMRuntime(env,now)&&commandPurpose(scope?.purpose)&&
+   [scope.partnerId,scope.leadId,scope.requestId,scope.expiresAt].every(safeId)&&
+   revision(scope.revision)&&sha(scope.sourceHash)&&scope.expiresAt>now&&scope.expiresAt-now<=15000);
 }
 export function nativeMStoredRowInWindow(scope,row,p,env=process.env,now=Date.now()){
- const g=nativePurposeWindow(scope?.purpose,env,now);
- return Boolean(g)&&nativeMCommandInWindow(scope,env,now)&&p?.authority_mode===NATIVE_M_MODE&&
-   [g.partner_id,String(g.partner_id)].includes(row?.source_partner_id)&&row.source_request_id===g.source_key&&
-   p.authority_kid===g.kid&&p.native_witness_id===g.witness_id&&p.source_request_id===g.source_key&&
-   p.source_partner_id===g.partner_id&&p.odoo_lead_id===g.lead_id&&
-   p.source_revision===g.revision&&p.source_hash===g.source_hash;
+ return nativeMCommandInWindow(scope,env,now)&&nativeStoredProof(p,env,now)&&
+   [scope.requestId,String(scope.requestId)].includes(row?.id)&&row.owner_type==="salon"&&
+   row.source_namespace==="odoo_online"&&[IDS.company,String(IDS.company)].includes(row.source_company_id)&&
+   [IDS.site,String(IDS.site)].includes(row.source_website_id)&&
+   [scope.partnerId,String(scope.partnerId)].includes(row.source_partner_id)&&
+   row.source_request_id===p.source_request_id&&p.source_partner_id===scope.partnerId&&
+   p.odoo_lead_id===scope.leadId&&p.source_revision===scope.revision&&p.source_hash===scope.sourceHash;
 }
 const denied = reason => {throw Object.assign(new Error('US_G3_AUTHORITY_HOLD_'+reason),{code:'US_G3_AUTHORITY_HOLD_'+reason});};
 const require = (ok, reason) => {if (!ok) denied(reason);};
@@ -103,6 +91,15 @@ export function runtimeReleaseAllowed() { return RELEASE_ADMITTED; }
 
 // Gate for the established consumer AFTER all existing strict parsing, key and signature
 // checks. Trust values are taken from protected server key registry, never request JSON.
+export function nativeOwnerSalonDecision(evidence) {
+ const p=evidence?.partner,l=evidence?.lead,n=evidence?.native_committed;
+ return Boolean(evidence?.installation==="totem-platform"&&evidence.actor_uid===null&&
+   evidence.company_id===IDS.company&&evidence.website_id===IDS.site&&evidence.team_id===IDS.team&&
+   p?.x_totem_us_account_kind==="salon"&&p.x_totem_us_profile_status==="approved"&&
+   p.x_totem_us_approval_revision==="1"&&relation(p.x_totem_us_approved_by_id)===2&&
+   relation(l?.stage_id)===82&&n?.method==="action1185_server_postcommit"&&n.revision==="1"&&
+   safeId(n.witness_id)&&!effectiveSuccessorDecision(evidence));
+}
 export function verifySignedAuthority(evidence,kid,verifiedFingerprint,trust) {
   const native=trust?.mode===NATIVE_M_MODE;
   require((native||trust?.mode===MODE)&&stringKid(trust?.kid)&&stringKid(trust?.retiredOwnerKid)&&
@@ -124,11 +121,13 @@ export function verifySignedAuthority(evidence,kid,verifiedFingerprint,trust) {
   if(native){
     require(p.x_totem_us_account_kind==='salon'&&evidence.target===null,'NATIVE_SALON');
     const n=evidence.native_committed;
-    require(exactKeys(n,['method','witness_id','source_hash','revision'])&&
+    require((exactKeys(n,['method','witness_id','source_hash','revision'])||
+            (n?.revision==="2"&&exactKeys(n,['method','witness_id','source_hash','revision','replaces_source_hash'])&&
+             sha(n.replaces_source_hash)&&n.replaces_source_hash!==n.source_hash))&&
       n.method==='action1185_server_postcommit'&&safeId(n.witness_id)&&n.revision===(successor?'2':'1')&&
       n.source_hash===l.x_totem_us_source_hash,'NATIVE_COMMITTED');
   }else require(!Object.hasOwn(evidence,'native_committed'),'NATIVE_COMMITTED');
-  require(relation(p.x_totem_us_approved_by_id)===(successor?2:IDS.reviewer),'APPROVER');
+  require(relation(p.x_totem_us_approved_by_id)===(successor||native&&nativeOwnerSalonDecision(evidence)?2:IDS.reviewer),'APPROVER');
   const needsTarget=p.x_totem_us_account_kind==='master'&&p.x_totem_us_master_entry_mode==='existing_salon';
   if (needsTarget) {
     const target=evidence.target;
