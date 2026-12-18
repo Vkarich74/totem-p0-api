@@ -2,13 +2,32 @@
 // Schema evidence: 2026-11-16 production schema-only snapshot (core_user_id nullable).
 // The audit is part of the SAME caller transaction; never silently swallow failure.
 export const US_SAAS_SYSTEM_ACTOR = Object.freeze({actor:"system:us_saas_reconciliation"});
-const EVENTS = new Set(["owner_opening.odoo_paid_entitlement_reconciled","owner_opening.odoo_entitlement_revoked"]);
+const RECONCILED="owner_opening.odoo_paid_entitlement_reconciled";
+const EVENTS = new Set([RECONCILED,"owner_opening.odoo_entitlement_revoked"]);
 function invalid(){const e=new Error("US_SAAS_SYSTEM_AUDIT_CONTRACT_INVALID");e.code=e.message;return e;}
 // PostgreSQL bigint may arrive as a canonical decimal string; reject coercion.
 const id=x=>{
   if(typeof x!=="number"&&(typeof x!=="string"||!/^[1-9][0-9]*$/.test(x)))return 0;
   const n=Number(x);return Number.isSafeInteger(n)&&n>0?n:0;
 };
+function renewalIdentity(request,data){
+  const start=typeof data?.effective_from==="string"?Date.parse(data.effective_from):NaN;
+  const end=typeof data?.effective_until==="string"?Date.parse(data.effective_until):NaN;
+  if(!id(request?.id)||!id(data?.billing_id)||!id(data?.subscription_order_id)||!id(data?.invoice_id)||
+    typeof data.commercial_policy_version!=="string"||!/^[A-Za-z0-9_.-]{1,40}$/.test(data.commercial_policy_version)||
+    !Number.isFinite(start)||!Number.isFinite(end)||start>=end)throw invalid();
+  return {request_id:id(request.id),billing_id:id(data.billing_id),subscription_order_id:id(data.subscription_order_id),
+    invoice_id:id(data.invoice_id),effective_from:new Date(start).toISOString(),
+    effective_until:new Date(end).toISOString(),commercial_policy_version:data.commercial_policy_version};
+}
+// Caller must hold the canonical request and subscription locks. A historical
+// audit without a start boundary cannot prove an exact identity; keep it intact.
+export async function readUsSaasReconciliationAudit(db,{request,data}={}){
+  const identity={entity_type:"owner_opening_request",entity_id:id(request?.id),...renewalIdentity(request,data)};
+  const r=await db.query("SELECT id FROM public.audit_events WHERE event_type=$1 AND data @> $2::jsonb ORDER BY id LIMIT 1",
+    [RECONCILED,JSON.stringify(identity)]);
+  return r.rows[0]??null;
+}
 export async function writeSystemUsSaasReconciliationAudit(db,{request,admin,eventType,data={}}={}){
   if(!db||typeof db.query!=="function"||admin?.actor!==US_SAAS_SYSTEM_ACTOR.actor||
      admin.id!=null||admin.email!=null||!EVENTS.has(eventType)||!id(request?.id)||
@@ -16,14 +35,8 @@ export async function writeSystemUsSaasReconciliationAudit(db,{request,admin,eve
      id(request.source_company_id)!==4||id(request.source_website_id)!==5)throw invalid();
   const payload={entity_type:"owner_opening_request",entity_id:id(request.id),
     request_id:id(request.id),owner_type:request.owner_type,status:request.status};
-  if(eventType==="owner_opening.odoo_paid_entitlement_reconciled"){
-    if(!id(data.billing_id)||!id(data.subscription_order_id)||!id(data.invoice_id)||
-      typeof data.commercial_policy_version!=="string"||
-      !/^[A-Za-z0-9_.-]{1,40}$/.test(data.commercial_policy_version)||
-      typeof data.effective_until!=="string"||!Number.isFinite(Date.parse(data.effective_until)))throw invalid();
-    Object.assign(payload,{billing_id:id(data.billing_id),subscription_order_id:id(data.subscription_order_id),
-      invoice_id:id(data.invoice_id),effective_until:data.effective_until,
-      commercial_policy_version:data.commercial_policy_version});
+  if(eventType===RECONCILED){
+    Object.assign(payload,renewalIdentity(request,data));
   }else{
     if(typeof data.reason!=="string"||!/^ODOO_[A-Z0-9_]{1,75}$/.test(data.reason))throw invalid();
     payload.reason=data.reason;

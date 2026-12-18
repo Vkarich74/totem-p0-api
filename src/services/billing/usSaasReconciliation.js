@@ -7,8 +7,8 @@ import {assertUsPaidEvidenceForLockedRequest} from "../provision/ownerOpeningCan
 import {validG3Seal} from "../provision/usOdooG3SealProof.js";
 import {createUsOdooReadOnlyClient} from "./usOdooReadOnlyClient.js";
 import {isUsOdooServicePeriodPolicy} from "./usOdooPaidEntitlement.js";
-import {persistUsSaasPaidProjection,readUsSaasTransactionClock,usSaasAuditId} from "./usSaasEntitlementProjection.js";
-import {US_SAAS_SYSTEM_ACTOR,writeSystemUsSaasReconciliationAudit} from "./usSaasReconciliationAudit.js";
+import {assertUsSaasPaidProjectionTransition,persistUsSaasPaidProjection,readUsSaasTransactionClock,usSaasAuditId} from "./usSaasEntitlementProjection.js";
+import {readUsSaasReconciliationAudit,US_SAAS_SYSTEM_ACTOR,writeSystemUsSaasReconciliationAudit} from "./usSaasReconciliationAudit.js";
 
 const CURRENT=new Set(["activated","email_ready","email_sent","email_failed"]);
 const id=v=>Number.isSafeInteger(Number(v))&&Number(v)>0?Number(v):0;
@@ -105,11 +105,15 @@ async function reconcileOpening({pool,requestId,writeAudit,operator,sourceAdmin,
     (current.provider_verified_at!=null&&observed<=ms(current.provider_verified_at)))throw fail("US_SAAS_RECONCILIATION_EVIDENCE_STALE");
   if(evidence.commercialPolicyVersion!==policy.version||ms(evidence.periodEndExclusiveUtc)<ms(current.current_period_end))throw fail("US_SAAS_RENEWAL_PERIOD_REGRESSION");
   assertUsPaidEvidenceForLockedRequest(locked,evidence,clock);
+  const transition=assertUsSaasPaidProjectionTransition(current,locked,evidence,clock,"RECONCILE");
   const result=await persistUsSaasPaidProjection(db,locked,evidence,clock,assertUsPaidEvidenceForLockedRequest,{operation:"RECONCILE"});
   if(id(result.id)!==id(current.id))throw fail("US_SAAS_RECONCILIATION_NEW_ROW_FORBIDDEN");
   const status="PAID_VERIFIED",eventType="owner_opening.odoo_paid_entitlement_reconciled";
-  const data={billing_id:id(current.id),subscription_order_id:id(evidence.subscriptionOrderId),invoice_id:id(evidence.invoiceId),effective_until:evidence.periodEndExclusiveUtc,commercial_policy_version:policy.version};
-  const audit=await writeAudit(db,{request:locked,admin:operator,eventType,data});
+  const data={billing_id:id(current.id),subscription_order_id:id(evidence.subscriptionOrderId),invoice_id:id(evidence.invoiceId),effective_from:evidence.periodStartUtc,effective_until:evidence.periodEndExclusiveUtc,commercial_policy_version:policy.version};
+  // Both request and existing subscription are still locked. The audit identity
+  // is a business identity, independent of the admin/system actor and proof time.
+  const existing=transition==="REFRESH"?await readUsSaasReconciliationAudit(db,{request:locked,data}):null;
+  const audit=existing??await writeAudit(db,{request:locked,admin:operator,eventType,data});
   const auditId=usSaasAuditId(audit?.id);
   if(!auditId)throw fail("US_SAAS_RECONCILIATION_AUDIT_REQUIRED");
   if(queue)await assertQueue(db);
