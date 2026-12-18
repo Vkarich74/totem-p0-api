@@ -16,6 +16,7 @@ import { buildUsPayC11LiveExistingOAuthCallback } from "./routes/usPayC11LiveExi
 
 import { resolveTenant } from "./middleware/resolveTenant.js";
 import { resolveAuth } from "./middleware/resolveAuth.js";
+import {isolateExec39Bearer} from "./auth/usExec39Scope.js";
 import { rateLimit } from "./middleware/rateLimit.js";
 
 import { createPublicRouter } from "./routes/public.js";
@@ -118,6 +119,7 @@ app.use(express.json({verify(req,res,buf){
     req.usG3RawBody=Buffer.from(buf);
 }}));
 app.use(cookieParser());
+app.use(isolateExec39Bearer);
 
 // Stripe Connect OAuth redirect receives only a one-time code and CSRF state.
 // Server-side account binding is authenticated by the stored session.

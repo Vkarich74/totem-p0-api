@@ -50,6 +50,9 @@ import { buildUsServiceTaxReportRouter } from "./internalUsServiceTaxReport.js";
 import { buildUsPayC11LiveSellerRouter } from "./internalUsPayC11LiveSeller.js";
 import { buildUsPayC11LiveRefundRouter } from "./internalUsPayC11LiveRefund.js";
 
+import {buildExec39Router} from "./internalUsExec39.js";
+import {staffRole,exec39Enabled} from "../auth/usExec39Scope.js";
+
 export function createInternalRouter({ rlInternal } = {}){
 
 const r = express.Router();
@@ -68,6 +71,7 @@ const internalReadRateLimit =
     })(req, res, next);
   });
 
+r.use(buildExec39Router(pool,internalReadRateLimit));
 const adminAuthRouter = buildAdminAuthRouter();
 adminContainer.use('/auth', adminAuthRouter);
 adminProtectedContainer.use(AdminRuntimeGuard);
@@ -320,7 +324,7 @@ if(email){
 const result = await db.query(
 `SELECT id, email, role, enabled, password_hash
  FROM public.auth_users
- WHERE lower(email)=lower($1)
+ WHERE lower(email)=lower($1) AND role<>'salon_staff'
  LIMIT 1`,
 [email]
 );
@@ -331,7 +335,7 @@ if(phone){
 const result = await db.query(
 `SELECT id, email, role, enabled, password_hash, phone
  FROM public.auth_users
- WHERE phone=$1
+ WHERE phone=$1 AND role<>'salon_staff'
  LIMIT 1`,
 [phone]
 );
@@ -529,7 +533,7 @@ const whereClause = target?.lookup === "email"
 const userRes = await db.query(`
 SELECT ${fields.join(", ")}
 FROM public.auth_users
-WHERE ${whereClause}
+WHERE ${whereClause} AND role<>'salon_staff'
 LIMIT 1
 FOR UPDATE
 `,[target?.value]);
@@ -1108,8 +1112,16 @@ if(requestedOwnerSlug){
   const selectedSlug = contexts[0].slug;
   user = matchedUsers.find((candidate) => getOwnerSlugFromAuthUser(candidate, requestedRole) === selectedSlug) || matchedUsers[0];
 }
+} else if(req.body?.role===staffRole){
+if(exec39Enabled()&&email&&!phone&&!requestedOwnerSlug){
+ const x=await db.query(`SELECT id,email,role,enabled,password_hash FROM public.auth_users
+   WHERE lower(email)=lower($1) AND role='salon_staff' AND email_verified_at IS NOT NULL
+     AND must_set_password IS FALSE ORDER BY id LIMIT 2`,[email]);
+ user=x.rows.length===1?x.rows[0]:null;
+}
 } else {
 user = await findLoginUser(db, { email, phone });
+if(user?.role===staffRole)user=null;
 }
 
 if(!user || !user.enabled || !user.password_hash){
@@ -1140,6 +1152,16 @@ await db.query(`
 `, [preferredLoginChannel, Number(user.id)]);
 }
 
+if(user.role===staffRole){
+ const staff=await db.query(`SELECT id FROM public.auth_users WHERE id=$1 AND enabled IS TRUE
+    AND role='salon_staff' AND email_verified_at IS NOT NULL AND must_set_password IS FALSE
+    AND password_hash=$2 FOR UPDATE`,[user.id,user.password_hash]);
+ const binding=await db.query("SELECT salon_id FROM public.us_exec39_staff_access WHERE staff_id=$1 AND active",[user.id]);
+ if(staff.rows.length!==1||binding.rows.length!==1){
+   await db.query("ROLLBACK");
+   return res.status(401).json({ok:false,error:"INVALID_CREDENTIALS"});
+ }
+}
 const session = await createAuthSession(db, Number(user.id));
 
 const secret = String(process.env.JWT_SECRET || "").trim();

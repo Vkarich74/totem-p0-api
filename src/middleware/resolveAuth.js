@@ -6,7 +6,8 @@ import pkg from 'pg';
 
 const { Pool } = pkg;
 
-const ALLOWED_ROLES = new Set(['owner', 'salon_admin', 'master', 'system']);
+import {staffRole,exec39Enabled,staffPathAllowed} from "../auth/usExec39Scope.js";
+const ALLOWED_ROLES = new Set(['owner', 'salon_admin', 'master', 'system',staffRole]);
 const LEGACY_TOKEN_ROLES = new Set(['system', 'owner']);
 const IDLE_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const AUTH_RESOLVE_TIMEOUT_MS = 8000;
@@ -379,6 +380,8 @@ export async function resolveAuth(req,res,next,{withClient=withAuthClient}={}){
     const user_id = safeInt(payload?.user_id ?? payload?.id ?? payload?.sub);
     const roleRaw = String(payload?.role ?? '').trim();
     const session_id = String(payload?.session_id || '').trim() || null;
+    if(roleRaw===staffRole&&(!exec39Enabled()||!staffPathAllowed(req)||!session_id))
+      return res.status(403).json({ok:false,error:"EXEC39_SCOPE_DENIED"});
 
     if(!user_id || !ALLOWED_ROLES.has(roleRaw)){
       return next();
@@ -472,6 +475,10 @@ export async function resolveAuth(req,res,next,{withClient=withAuthClient}={}){
           idle_timeout_at: nextIdleTimeoutAt
         };
 
+        if(roleRaw===staffRole){
+          req.identity=emptyIdentity(user_id,staffRole);
+          return;
+        }
         if(shared){
           const rows=await readKgSharedMasterBindings(client,{principalId:user_id,requestId:payload.kg_shared_master_request_id});
           const binding=rows.length===1?rows[0]:null;

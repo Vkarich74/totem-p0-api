@@ -22,7 +22,7 @@ function isTimestampExpired(value) {
 }
 
 function requiresSessionForRole(role) {
-  return role === "salon_admin" || role === "master";
+  return role === "salon_admin" || role === "master" || role === "salon_staff";
 }
 
 function buildPublicIdentity() {

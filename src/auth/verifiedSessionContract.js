@@ -6,7 +6,7 @@ export function isVerifiedSessionClaim(payload){
  return payload?.auth_session_version===VERIFIED_SESSION_VERSION &&
    Number.isSafeInteger(Number(payload.user_id))&&Number(payload.user_id)>0 &&
    typeof payload.session_id==="string"&&payload.session_id.length>0 &&
-   ["salon_admin","master","admin"].includes(payload.role);
+   ["salon_admin","master","admin","salon_staff"].includes(payload.role);
 }
 const REAUTH=new Set(["/auth/login","/auth/start","/auth/verify","/auth/password/reset/start","/auth/password/reset/finish","/admin/auth/login"]);
 export function isReauthenticationRoute(req){
