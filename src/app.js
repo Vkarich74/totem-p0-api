@@ -9,6 +9,7 @@ import Redis from "ioredis";
 
 import { pool } from "./db.js";
 import { mountUsWatchdogSnapshot } from "./routes/internal/usWatchdogSnapshot.js";
+import { mountBridge2ProductionOff } from "./bridge2/commercialProductionAdapter.mjs";
 import { buildUsStripeTestWebhookHandler } from "./routes/usStripeTestWebhook.js";
 import { buildUsPayC11LiveConnectWebhook } from "./routes/usPayC11LiveConnectWebhook.js";
 import { buildUsC11LivePaymentWebhook } from "./routes/usPayC11LivePaymentWebhook.js";
@@ -56,6 +57,7 @@ if (process.env.REDIS_URL) {
 }
 
 const app = express();
+mountBridge2ProductionOff();
 app.set("trust proxy", 1);
 app.locals.redis = redis;
 mountUsWatchdogSnapshot(app);
