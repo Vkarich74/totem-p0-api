@@ -10,6 +10,7 @@ import Redis from "ioredis";
 import { pool } from "./db.js";
 import { mountUsWatchdogSnapshot } from "./routes/internal/usWatchdogSnapshot.js";
 import { mountBridge2ProductionOff } from "./bridge2/commercialProductionAdapter.mjs";
+import { mountBridge2ProductionProbe } from "./bridge2/productionProbe.mjs";
 import { buildUsStripeTestWebhookHandler } from "./routes/usStripeTestWebhook.js";
 import { buildUsPayC11LiveConnectWebhook } from "./routes/usPayC11LiveConnectWebhook.js";
 import { buildUsC11LivePaymentWebhook } from "./routes/usPayC11LivePaymentWebhook.js";
@@ -120,6 +121,7 @@ app.use(express.json({verify(req,res,buf){
   if(req.method==="POST"&&/^\/internal\/admin\/open-owner\/(?:odoo-intake|requests\/[0-9]+\/(?:approve|provision|activate|send-email|resend-email|manual-command\/prepare))\/?$/.test(String(req.originalUrl||req.url||"").split("?")[0]))
     req.usG3RawBody=Buffer.from(buf);
 }}));
+mountBridge2ProductionProbe(app);
 app.use(cookieParser());
 app.use(isolateExec39Bearer);
 
