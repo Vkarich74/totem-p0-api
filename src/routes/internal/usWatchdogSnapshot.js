@@ -54,7 +54,29 @@ export async function readFixedSnapshot({route,pem,database,credentialProvider,e
 export function mountUsWatchdogSnapshot(app,env=process.env){
   const enabled=env.T14_AGGREGATE_ADMITTED==="1"&&Boolean(env.T14_AGGREGATE_CA_PEM)&&
     ["HOLD","ACTIVE"].includes(env.T14_EXPECTED_MODE);
-  app.all(ROUTE,createUsWatchdogSnapshot({enabled,readerHash:env.T14_READER_TOKEN_SHA256,read:()=>
-    readFixedSnapshot({route:spec,pem:env.T14_AGGREGATE_CA_PEM,database:"railway",
-      credentialProvider:async()=>env.T14_EXECUTOR_PASSWORD,expectedMode:env.T14_EXPECTED_MODE})}));
+  const read=()=>readFixedSnapshot({route:spec,pem:env.T14_AGGREGATE_CA_PEM,database:"railway",
+    credentialProvider:async()=>env.T14_EXECUTOR_PASSWORD,expectedMode:env.T14_EXPECTED_MODE});
+  app.all(ROUTE,createUsWatchdogSnapshot({enabled,readerHash:env.T14_READER_TOKEN_SHA256,read}));
+  // R4: existing aggregate-only restricted TLS reader, approved 30-second cadence.
+  // No delivery, provider request, queue write, replay, or automatic repair.
+  if(env.TOTEM_US_ODOO_SAAS_WATCHDOG_ENABLED!=="true")return;
+  if(!enabled||!env.T14_EXECUTOR_PASSWORD){
+    console.error("US_SAAS_WATCHDOG_UNAVAILABLE",JSON.stringify({severity:"CRITICAL",reason:"NATIVE_PROFILE_UNBOUND"}));
+    return;
+  }
+  let running=false;
+  const sample=async()=>{
+    if(running)return;
+    running=true;
+    try{
+      const snapshot=await read();
+      console.info("US_SAAS_WATCHDOG",JSON.stringify(snapshot));
+    }catch{
+      console.error("US_SAAS_WATCHDOG_UNAVAILABLE",JSON.stringify({severity:"CRITICAL",reason:"SOURCE_UNAVAILABLE"}));
+    }finally{running=false;}
+  };
+  const timer=setInterval(sample,30000);
+  timer.unref?.();
+  const first=setTimeout(sample,1000);
+  first.unref?.();
 }
