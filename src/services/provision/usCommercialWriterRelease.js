@@ -1,8 +1,13 @@
+import {nativeP13IngressBound,withNativeP13Receipt,currentNativeP13Receipt,assertNativeP13Scope} from "../../bridge2/nativeP13Authority.mjs";
+import {withNativeRenewalReceipt,currentNativeRenewalReceipt} from '../../bridge2/nativeRenewalAuthority.mjs';
+import {withNativeInitialReceipt,currentNativeInitialReceipt,nativeInitialIngressBound} from "../../bridge2/nativeInitialAuthority.mjs";
 // R6 installed native reader capability is separate from authorization to write.
 // TEST transport/flags cannot provide a paid commercial grant for a real client.
 import {AsyncLocalStorage} from 'node:async_hooks';
 const operationScope = new AsyncLocalStorage();
 let native=null;
+let initialBound=false;
+let p13Bound=false;
 const denied={contract:'us_g5_t3_t4_t5_v1',release:'HOLD',activation:false,welcome:false,projection_write:false,role_operations:false,policy:'UNAPPROVED',source_receipt:'ACTIVATION_WELCOME_CONTRACT_REQUIRED',migration:'NOT_AUTHORIZED'};
 const codes={activation:'US_G3_COMMERCIAL_ACTIVATION_RELEASE_HOLD',welcome:'US_G3_WELCOME_RELEASE_HOLD',projection:'US_SAAS_PROJECTION_RELEASE_HOLD',role:'US_ROLE_CONTEXT_HOLD'};
 const kinds=new Set(['INITIAL','RENEW','EXPIRE','TERMINATE','RESTORE']);
@@ -18,6 +23,37 @@ export function commercialWriterRelease(){
  const a=operationScope.getStore(),current=a&&a.validUntilMs>Date.now();
  return Object.freeze({...denied,source_receipt:native?'NATIVE_READER_BOUND_ADMIN_AND_FINANCIAL_AUTHORITY_REQUIRED':denied.source_receipt,
   activation:!!current&&a.kind==='INITIAL',projection_write:!!current&&kinds.has(a.kind)});
+}
+// R10 narrow real server authority for INITIAL only. Existing Admin verifier and
+// all other event admissions remain unchanged. The protected receipt is privately
+// branded only after exact LIVE Odoo approval, attempted claim and Core source read.
+export function bindNativeInitialExecutor(){if(initialBound||!nativeInitialIngressBound())throw Error('NATIVE_INITIAL_ALREADY_BOUND');initialBound=true;}
+export function nativeInitialExecutorBound(){return initialBound;}
+export async function withNativeInitialWriterAdmission(receipt,work){
+ if(!initialBound||typeof work!=='function')throw Object.assign(Error('NATIVE_INITIAL_EXECUTOR_UNBOUND'),{status:409});
+ return withNativeInitialReceipt(receipt,()=>{
+  const r=currentNativeInitialReceipt();if(!r||r.event.kind!=='INITIAL')throw Object.assign(Error('NATIVE_INITIAL_AUTHORITY_REQUIRED'),{status:409});
+  return operationScope.run(Object.freeze({kind:'INITIAL',address:r.address,validUntilMs:r.validUntilMs,nativeInitial:true}),work);
+ });
+}
+export async function withNativeRenewalWriterAdmission(receipt,work){
+ if(typeof work!=='function')throw Object.assign(Error('NATIVE_RENEWAL_EXECUTOR_UNBOUND'),{status:409});
+ return withNativeRenewalReceipt(receipt,()=>{
+  const r=currentNativeRenewalReceipt();if(!r||r.event.kind!=='RENEW')throw Object.assign(Error('NATIVE_RENEWAL_AUTHORITY_REQUIRED'),{status:409});
+  return operationScope.run(Object.freeze({kind:'RENEW',address:r.address,validUntilMs:r.validUntilMs,nativeRenewal:true}),work);
+ });
+}
+export function bindNativeP13Executor(){if(p13Bound||!nativeP13IngressBound())throw Error('NATIVE_P13_ALREADY_BOUND');p13Bound=true;}
+export async function withNativeP13WriterAdmission(receipt,work){
+ if(!p13Bound||typeof work!=='function')throw Object.assign(Error('NATIVE_P13_EXECUTOR_UNBOUND'),{status:409});
+ return withNativeP13Receipt(receipt,()=>{
+   const r=currentNativeP13Receipt();if(!r||r.event.kind!=='TERMINATE')throw Object.assign(Error('NATIVE_P13_AUTHORITY_REQUIRED'),{status:409});
+   return operationScope.run(Object.freeze({kind:'TERMINATE',address:r.address,validUntilMs:r.validUntilMs,nativeP13:true}),work);
+ });
+}
+export function assertUsP13RevocationAdmission({event,address,proof}={}){
+ const a=operationScope.getStore();if(!a||a.kind!=='TERMINATE'||a.nativeP13!==true||a.validUntilMs<=Date.now())throw Object.assign(Error('NATIVE_P13_REVOCATION_AUTHORITY_REQUIRED'),{status:409});
+ return assertNativeP13Scope(event,address,proof);
 }
 export function usCommercialRuntimeBound(){return native!==null;}
 export async function withUsCommercialWriterAdmission(context,work){

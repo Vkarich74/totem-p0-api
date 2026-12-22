@@ -1,4 +1,6 @@
-import {assertUsCommercialWriterReleased} from "../provision/usCommercialWriterRelease.js";
+import {verifyProtectedP13Decision,readExactNativeP13Root} from "../../bridge2/nativeP13Decision.mjs";
+import {US_SAAS_SYSTEM_ACTOR,writeSystemUsSaasReconciliationAudit} from "./usSaasReconciliationAudit.js";
+import {assertUsCommercialWriterReleased,nativeInitialExecutorBound,assertUsP13RevocationAdmission} from "../provision/usCommercialWriterRelease.js";
 import {readUsSaasProjectionPolicy as readPolicy} from "./usSaasAuthorityReadOnly.js";
 // G5-T5: US-only Odoo SaaS entitlement projection on EXISTING Core billing_subscriptions.
 // Odoo is the only payment authority. This code NEVER charges a wallet/Stripe.
@@ -14,14 +16,15 @@ function DENY(reason,us=true){return Object.freeze({
   subscription_status:"blocked",access_state:"blocked",
 });}
 export function readUsSaasProjectionPolicy(env=process.env){
+  if(nativeInitialExecutorBound()&&env.TOTEM_US_ODOO_SAAS_ACCESS_ENABLED==="true")return Object.freeze({version:"P03_V1_ODOO20",maxEvidenceAgeMs:MAX_EVIDENCE_AGE_MS,nativeInitial:true,coveredOwnerTypes:Object.freeze(["salon"])});
   return readPolicy(env);
 }
 export function assessUsSaasProjection(row,{marketUs=false,source=null,
-  now=new Date(),policy=null}={}){
+  now=new Date(),policy=null,nativeAuditVerified=false}={}){
   if(!marketUs&&!source&&row?.provider_namespace!=="odoo_online"){
     return {managed:false};
   }
-  return DENY("US_SAAS_PROJECTION_RELEASE_HOLD");
+  if(policy?.nativeInitial!==true||policy.version!=="P03_V1_ODOO20"||nativeAuditVerified!==true)return DENY("US_SAAS_PROJECTION_RELEASE_HOLD");
   const clock=date(now);
   if(!clock)return DENY("US_SAAS_CLOCK_INVALID");
   if(!source||source.source_namespace!=="odoo_online"||
@@ -62,11 +65,11 @@ export function assessUsSaasProjection(row,{marketUs=false,source=null,
 // lock=true is ONLY for a transaction client. Reconciliation updates the
 // same source and billing rows; SHARE locks serialize a commercial write
 // with verified provider revocation. Re-read the database clock at commit.
-export async function getUsSaasAccess(db,{ownerType,ownerId,policy=null,now=new Date(),lock=false}={}){
+export async function getUsSaasAccess(db,{ownerType,ownerId,policy=readUsSaasProjectionPolicy(),now=new Date(),lock=false}={}){
   if(!TYPE.has(ownerType)||!number(ownerId))throw fail("US_SAAS_OWNER_INVALID");
   const id=number(ownerId);
   const sourceRows=await db.query(
-    "SELECT id,status,source_namespace,source_company_id,source_website_id,"+
+    "SELECT id,status,owner_type,created_auth_user_id,precheck_result_json,source_namespace,source_company_id,source_website_id,"+
     "source_partner_id,source_request_id FROM public.owner_opening_requests "+
     "WHERE owner_type=$1 AND created_owner_id=$2 "+
     "AND source_namespace='odoo_online' ORDER BY id DESC LIMIT 2"+(lock?" FOR SHARE":""),[ownerType,id]);
@@ -91,8 +94,16 @@ export async function getUsSaasAccess(db,{ownerType,ownerId,policy=null,now=new 
     return {managed:false};
   // Database clock is authoritative at the exact commercial operation.
   const clock=await db.query("SELECT clock_timestamp() AS now");
+  let nativeAuditVerified=false;
+  if(policy?.nativeInitial===true&&source?.owner_type==='salon'&&row?.provider_policy_version==='P03_V1_ODOO20'&&source?.precheck_result_json?.odoo_source_revocation==null){
+    const p=source.precheck_result_json?.odoo_source_proof,start=new Date(row.current_period_start),end=new Date(row.current_period_end);
+    if(typeof p?.source_hash==='string'&&/^[a-f0-9]{64}$/.test(p.source_hash)&&number(row.provider_subscription_order_id)&&number(row.provider_invoice_id)&&Number.isFinite(start.getTime())&&Number.isFinite(end.getTime())){
+      const audit=await db.query(`SELECT z.id FROM public.audit_events z WHERE ((z.event_type='owner_opening.activated' AND z.actor='system:us_odoo_commercial' AND z.data->>'bridge2_revision'='1' AND z.data->>'bridge2_event_id'=$2||'/1') OR (z.event_type='owner_opening.odoo_paid_entitlement_reconciled' AND z.actor='system:us_saas_reconciliation' AND z.data->>'bridge2_revision' ~ '^([2-9]|[1-9][0-9]+)$' AND z.data->>'bridge2_event_id'=$2||'/'||(z.data->>'bridge2_revision') AND EXISTS (SELECT 1 FROM public.audit_events i WHERE i.event_type='owner_opening.activated' AND i.actor='system:us_odoo_commercial' AND i.core_user_id IS NULL AND i.data->>'request_id'=$1 AND i.data->>'entity_id'=$1 AND i.data->>'bridge2_event_id'=$2||'/1' AND i.data->>'bridge2_revision'='1' AND i.data->>'agreement_approval_hash'=z.data->>'agreement_approval_hash' AND i.data->>'agreement_version'=z.data->>'agreement_version'))) AND z.core_user_id IS NULL AND z.data->>'request_id'=$1 AND z.data->>'entity_id'=$1 AND z.data->>'owner_type'='salon' AND data->>'source_hash'=$3 AND data->>'invoice_id'=$4 AND data->>'subscription_order_id'=$5 AND data->>'effective_from'=$6 AND data->>'effective_until'=$7 AND data->>'claim_id' ~ '^[a-f0-9]{32}$' AND data->>'agreement_approval_hash' ~ '^[a-f0-9]{64}$' AND nullif(data->>'agreement_version','') IS NOT NULL AND data->>'commercial_policy_version'='P03_V1_ODOO20' LIMIT 2`,[String(source.id),`bridge2/commercial/${source.id}/${row.provider_subscription_order_id}`,p.source_hash,String(row.provider_invoice_id),String(row.provider_subscription_order_id),start.toISOString(),end.toISOString()]);
+      nativeAuditVerified=audit.rows.length===1;
+    }
+  }
   return assessUsSaasProjection(row,{
-    marketUs,source,now:clock.rows[0]?.now,policy,
+    marketUs,source,now:clock.rows[0]?.now,policy,nativeAuditVerified,
   });
 }
 // 7.03/7.05: decide only ordinary paid refresh/renewal. Restoration is a
@@ -229,5 +240,49 @@ export async function persistUsSaasPaidProjection(db,lockedRequest,evidence,now,
 // as a fail-closed compatibility boundary, without a mutation path.
 export async function revokeUsSaasProjection(db,lockedRequest,evidence={}){
   assertUsCommercialWriterReleased("projection");
-  throw fail("US_SAAS_REVOCATION_POLICY_HOLD");
+  const {event,address,proof}=evidence;
+  if(event?.kind!=="TERMINATE")throw fail("US_SAAS_REVOCATION_POLICY_HOLD");
+  assertUsP13RevocationAdmission({event,address,proof});
+  if(typeof db?.query!=="function"||number(lockedRequest?.id)!==address?.request_id)
+    throw fail("US_SAAS_P13_SOURCE_SCOPE_INVALID");
+  const requestRows=await db.query("SELECT * FROM public.owner_opening_requests WHERE id=$1 FOR UPDATE",[address.request_id]);
+  if(requestRows.rows.length!==1)throw fail("US_SAAS_P13_SOURCE_CHANGED");
+  const request=requestRows.rows[0];
+  const rows=await db.query("SELECT * FROM public.billing_subscriptions WHERE owner_type=$1 AND owner_id=$2 LIMIT 2 FOR UPDATE",[address.owner_type,address.cabinet_id]);
+  if(rows.rows.length!==1)throw fail("US_SAAS_P13_EXISTING_PROJECTION_REQUIRED");
+  const checked=verifyProtectedP13Decision(proof,event,address,request,(await readUsSaasTransactionClock(db)).getTime());
+  if(checked.valid!==true)throw fail(checked.reason);
+  const prior=await readExactNativeP13Root(db,event,address,checked,{lock:true});
+  if(prior.valid!==true||prior.billingId!==number(rows.rows[0].id))throw fail(prior.reason??"US_SAAS_P13_PRIOR_ROOT_UNVERIFIED");
+  const clock=await readUsSaasTransactionClock(db);
+  if(verifyProtectedP13Decision(proof,event,address,request,clock.getTime()).valid!==true)
+    throw fail("US_SAAS_P13_EVIDENCE_EXPIRED_UNDER_LOCK");
+  assertUsP13RevocationAdmission({event,address,proof});
+  const updated=await db.query(
+    "UPDATE public.billing_subscriptions SET subscription_status='blocked',"+
+    "blocked_at=clock_timestamp(),provider_revoked_at=clock_timestamp(),updated_at=NOW() "+
+    "WHERE id=$1 AND owner_type=$2 AND owner_id=$3 AND provider_namespace='odoo_online' "+
+    "AND provider_company_id=4 AND provider_website_id=5 AND currency='USD' AND wallet_only=false "+
+    "AND billing_model='subscription' AND provider_policy_version='P03_V1_ODOO20' "+
+    "AND provider_partner_id=$4 AND provider_source_request_id=$5 AND provider_subscription_order_id=$6 AND provider_invoice_id=$7 "+
+    "AND current_period_start=$8::timestamptz AND current_period_end=$9::timestamptz "+
+    "AND current_period_end<=clock_timestamp() AND subscription_status='active' "+
+    "AND blocked_at IS NULL AND provider_revoked_at IS NULL RETURNING *",
+    [prior.billingId,address.owner_type,address.cabinet_id,address.partner_id,address.source_key,address.subscription_order_id,
+     checked.invoiceId,new Date(checked.periodStartMs).toISOString(),new Date(checked.cutoffMs).toISOString()]);
+  if(updated.rows.length!==1||number(updated.rows[0].id)!==prior.billingId)throw fail("US_SAAS_P13_REVOCATION_RACE");
+  const audit=await writeSystemUsSaasReconciliationAudit(db,{request,admin:US_SAAS_SYSTEM_ACTOR,eventType:"owner_opening.odoo_entitlement_revoked",nativeP13Context:{event,address,proof},data:{
+    reason:"ODOO_P13_PAID_CUTOFF",billing_id:prior.billingId,subscription_order_id:address.subscription_order_id,
+    invoice_id:checked.invoiceId,transaction_id:checked.transactionId,payment_id:checked.paymentId,
+    effective_from:new Date(checked.periodStartMs).toISOString(),effective_until:new Date(checked.cutoffMs).toISOString(),
+    commercial_policy_version:"P03_V1_ODOO20",bridge2_event_id:event.eventId,bridge2_revision:event.revision,
+    agreement_approval_hash:checked.agreementHash,agreement_version:checked.agreementVersion,source_hash:checked.sourceHash,
+    p13_decision_id:checked.decisionId,p13_claim_id:checked.claimId,p13_approval_message_id:checked.approvalMessageId,
+    p13_actor_uid:checked.approvalUid,p13_approved_at:new Date(checked.approvedAtMs).toISOString(),prior_audit_event_id:prior.priorAuditId
+  }});
+  if(!usSaasAuditId(audit?.id))throw fail("US_SAAS_P13_AUDIT_REQUIRED");
+  assertUsP13RevocationAdmission({event,address,proof});
+  if(verifyProtectedP13Decision(proof,event,address,request,(await readUsSaasTransactionClock(db)).getTime()).valid!==true)
+    throw fail("US_SAAS_P13_EVIDENCE_EXPIRED_BEFORE_COMMIT");
+  return Object.freeze({status:"P13_TERMINATED_PENDING_COMMIT",auditEventId:usSaasAuditId(audit.id),billingId:prior.billingId});
 }

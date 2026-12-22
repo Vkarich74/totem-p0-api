@@ -1,3 +1,9 @@
+import {prepareNativeP13Receipt} from "./nativeP13Authority.mjs";
+import {withNativeP13WriterAdmission} from "../services/provision/usCommercialWriterRelease.js";
+import {revokeUsSaasProjection} from "../services/billing/usSaasEntitlementProjection.js";
+import {prepareNativeInitialReceipt,nativeInitialPaidEvidence,NATIVE_INITIAL_ACTOR} from "./nativeInitialAuthority.mjs";
+import {withNativeInitialWriterAdmission} from "../services/provision/usCommercialWriterRelease.js";
+import {activateOwnerOpeningCanonical} from "../services/provision/ownerOpeningCanonicalActivation.js";
 // Bridge2 routes into the existing US commercial authority; no new writer.
 import {activateUsAdminRequest} from "../routes/internal/usAdminCommercialRoutes.js";
 import {prepareUsPaidActivationEvidence,readUsNativePaidObservation} from "../services/provision/usPaidOwnerOpeningGate.js";
@@ -17,7 +23,7 @@ function scoped(request,address){
 
 // The caller supplies only server-authenticated Admin command context and
 // independently read native binding; a diagnostic/Portal request cannot act.
-export function bindBridge2ExistingExecutor({pool, readTrusted, readAuthorizedAdminCommand}={}) {
+export function bindBridge2ExistingExecutor({pool, readTrusted, readAuthorizedAdminCommand,initialCallbacks}={}) {
  if(typeof pool?.query!=="function"||typeof readTrusted!=="function")
   throw TypeError("BRIDGE2_COMMERCIAL_NATIVE_SCOPE_UNBOUND");
  return Object.freeze({
@@ -35,6 +41,28 @@ export function bindBridge2ExistingExecutor({pool, readTrusted, readAuthorizedAd
    const [paid,access]=await Promise.all([prepareUsPaidActivationEvidence(native.request),
      getUsSaasAccess(pool,{ownerType:"salon",ownerId:address.cabinet_id,policy:readUsSaasProjectionPolicy(),lock:false})]);
    return Object.freeze({paid,access});
+  },
+  async executeNativeInitial(event,address,proof,ingress){
+   if(!initialCallbacks)return pending('NATIVE_INITIAL_CANONICAL_CALLBACKS_UNBOUND');
+   // Actual Core row independently read again, not the HTTP body's authority.
+   const n=await readTrusted(address);
+   if(n?.verified!==true||!scoped(n.request,address))return pending('CANONICAL_SOURCE_UNVERIFIED');
+   const receipt=prepareNativeInitialReceipt({event,address,proof,request:n.request,ingress});
+   return withNativeInitialWriterAdmission(receipt,async()=>{
+     const paidEvidence=nativeInitialPaidEvidence(n.request);
+     return activateOwnerOpeningCanonical({...initialCallbacks,pool,requestId:address.request_id,admin:NATIVE_INITIAL_ACTOR,paidEvidence,requireUsScope:true});
+   });
+  },
+  async executeNativeP13(event,address,proof,ingress){
+   const n=await readTrusted(address);if(n?.verified!==true||!scoped(n.request,address))return pending('CANONICAL_SOURCE_UNVERIFIED');
+   const receipt=await prepareNativeP13Receipt({pool,event,address,proof,request:n.request,ingress});
+   return withNativeP13WriterAdmission(receipt,async()=>{
+     const db=await pool.connect();try{
+       await db.query('BEGIN');await db.query("SET LOCAL lock_timeout = '2000ms'");await db.query("SET LOCAL statement_timeout = '5000ms'");
+       const result=await revokeUsSaasProjection(db,n.request,{event,address,proof:receipt.proof});
+       await db.query('COMMIT');return result;
+     }catch(e){await db.query('ROLLBACK').catch(()=>{});throw e;}finally{db.release();}
+   });
   },
   async execute(kind,address,adminContext){
    if(kind!=="INITIAL"&&kind!=="RENEW")return pending("NATIVE_COMMERCIAL_TRANSITION_NOT_RELEASED");

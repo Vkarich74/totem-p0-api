@@ -1,3 +1,4 @@
+import {currentNativeInitialReceipt,assertNativeInitialSource,NATIVE_INITIAL_ACTOR} from "../../bridge2/nativeInitialAuthority.mjs";
 import {assertUsOdooSourceNotRevoked,coordinateVerifiedUsOdooRevocation,assertUsOdooSuccessorMayReplaceLockedRequest} from "../../services/provision/usOdooSourceRegistration.js";
 import {readVerifiedNativeSourceRevocation} from "../../services/provision/usG3ManualEvidenceVerifier.js";
 import {signNativeDraftReceipt} from "../../services/provision/nativeDraftReceipt.mjs";
@@ -895,7 +896,8 @@ async function writeOwnerOpeningAuditEvent(db, { request, eventType, admin, data
     ...data,
   };
 
-  const actor = admin.id==null&&!admin.email&&((admin.actor==="system:us_odoo_intake"&&["owner_opening.request_created","owner_opening.odoo_source_revised"].includes(eventType))||(admin.actor==="system:us_odoo_revocation"&&eventType==="owner_opening.odoo_source_revoked"))
+  const nativeActor=admin===NATIVE_INITIAL_ACTOR&&eventType==="owner_opening.activated"&&currentNativeInitialReceipt()&&assertNativeInitialSource(request,true);
+  const actor = nativeActor?NATIVE_INITIAL_ACTOR.actor:admin.id==null&&!admin.email&&((admin.actor==="system:us_odoo_intake"&&["owner_opening.request_created","owner_opening.odoo_source_revised"].includes(eventType))||(admin.actor==="system:us_odoo_revocation"&&eventType==="owner_opening.odoo_source_revoked"))
     ? admin.actor : admin.email || (admin.id ? `admin:${admin.id}` : "admin");
 
   return await insertDynamicPublicRow(db, "audit_events", {
@@ -3994,4 +3996,14 @@ export default function buildAdminOpenOwnerRouter(pool, internalReadRateLimit){
   });
 
   return r;
+}
+
+// Reuse the existing transaction entity and audit callbacks. No new route,
+// no Admin impersonation and no manual flag override. This callback set is
+// only valid in the narrowly branded native INITIAL scope.
+export function nativeInitialCanonicalCallbacks(){
+ return Object.freeze({getMarketCode:requestMarketCode,
+  assertMarketPolicy:r=>{assertNativeInitialSource(r);if(requestMarketCode(r)!=='US')throw Error('NATIVE_INITIAL_US_MARKET_REQUIRED');},
+  assertUsActivationReady:async(db,r,id)=>{await requireActiveAdminMarket(db,'US');return assertUsActivationReady(db,r,id);},
+  activateEntity:activateOwnerOpeningEntity,writeAudit:writeOwnerOpeningAuditEvent});
 }

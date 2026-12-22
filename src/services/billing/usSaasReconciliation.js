@@ -1,7 +1,9 @@
+import {prepareNativeRenewalReceipt,nativeRenewalPaidEvidence,assertNativeRenewalEvidence,assertNativeRenewalTransaction} from '../../bridge2/nativeRenewalAuthority.mjs';
+import {getUsSaasAccess,readUsSaasProjectionPolicy} from './usSaasEntitlementProjection.js';
 // G5-T5: revision-bound renewal/revocation of an EXISTING projection only.
 // Reuses the existing T2 verifier and T3 projection writer. No provisioning,
 // new entitlement row, wallet/Stripe, welcome, or CRM. Remains hard HOLD.
-import {assertUsCommercialWriterReleased} from "../provision/usCommercialWriterRelease.js";
+import {assertUsCommercialWriterReleased,withNativeRenewalWriterAdmission} from "../provision/usCommercialWriterRelease.js";
 import {prepareUsPaidActivationEvidence} from "../provision/usPaidOwnerOpeningGate.js";
 import {assertUsPaidEvidenceForLockedRequest} from "../provision/ownerOpeningCanonicalActivation.js";
 import {validG3Seal} from "../provision/usOdooG3SealProof.js";
@@ -59,6 +61,20 @@ export async function reconcileUsSaasOpeningFromQueue({pool,requestId,env=proces
  if(typeof assertLease!=="function"||!signal||typeof createClient!=="function")throw fail("US_SAAS_QUEUE_AUTHORITY_INVALID");
  return reconcileOpening({pool,requestId,env,writeAudit:writeSystemUsSaasReconciliationAudit,operator:US_SAAS_SYSTEM_ACTOR},{assertLease,signal,createClient});
 }
+export async function executeNativeRenewalFromQueue({pool,requestId,event,address,proof,protectedDecision,signal,assertLease}={}){
+ if(!pool?.connect||!pool?.query||Number(requestId)!==address?.request_id||event?.kind!=='RENEW')throw fail('NATIVE_RENEWAL_CONTRACT_INVALID');
+ const pre=await pool.query("SELECT * FROM public.owner_opening_requests WHERE id=$1",[id(requestId)]);
+ if(pre.rows.length!==1)throw fail('NATIVE_RENEWAL_SOURCE_UNVERIFIED');
+ const receipt=await prepareNativeRenewalReceipt({pool,event,address,proof,protectedDecision,request:pre.rows[0],signal,assertLease});
+ const value=await withNativeRenewalWriterAdmission(receipt,()=>reconcileOpening({pool,requestId,writeAudit:writeSystemUsSaasReconciliationAudit,operator:US_SAAS_SYSTEM_ACTOR},{assertLease,signal,native:receipt}));
+ if(value?.status!=='PAID_VERIFIED'||!id(value.audit_event_id))throw fail('NATIVE_RENEWAL_NOT_COMMITTED');
+ // Separate connection AFTER COMMIT; never trust the writer's returned row.
+ const p=receipt.paid,checked=receipt.checked;
+ const access=await getUsSaasAccess(pool,{ownerType:address.owner_type,ownerId:address.cabinet_id,policy:readUsSaasProjectionPolicy()});
+ const audit=await pool.query("SELECT id FROM public.audit_events WHERE id=$1 AND event_type='owner_opening.odoo_paid_entitlement_reconciled' AND data @> $2::jsonb LIMIT 2",[value.audit_event_id,JSON.stringify({request_id:address.request_id,entity_id:address.request_id,bridge2_event_id:event.eventId,bridge2_revision:event.revision,claim_id:checked.claimId,decision_id:checked.decisionId,source_hash:checked.sourceHash,agreement_approval_hash:checked.agreementHash,agreement_version:checked.agreementVersion,invoice_id:p.invoiceId,subscription_order_id:address.subscription_order_id,effective_from:new Date(p.periodStartMs).toISOString(),effective_until:new Date(p.periodEndMs).toISOString()})]);
+ if(audit.rows.length!==1||access?.access_state!=='active'||access?.can_write!==true||access?.subscription_order_id!==address.subscription_order_id||Date.parse(access.paid_until)!==p.periodEndMs)throw fail('NATIVE_RENEWAL_INDEPENDENT_READBACK_REQUIRED');
+ return {status:'ACTIVE_CONFIRMED',committed:true,eventId:event.eventId,revision:event.revision,address,auditEventId:id(value.audit_event_id),access:'ACTIVE_OBSERVED',claimId:checked.claimId,decisionId:checked.decisionId,sourceHash:checked.sourceHash,invoiceId:p.invoiceId,periodStartMs:p.periodStartMs,periodEndMs:p.periodEndMs,agreementApprovalHash:checked.agreementHash,agreementVersion:checked.agreementVersion};
+}
 async function reconcileOpening({pool,requestId,writeAudit,operator,sourceAdmin,env=process.env}={},queue){
  assertUsCommercialWriterReleased("projection");
  if(!pool||typeof pool.connect!=="function"||!id(requestId)||typeof writeAudit!=="function"||(!queue&&!id(operator?.id)))
@@ -78,10 +94,10 @@ async function reconcileOpening({pool,requestId,writeAudit,operator,sourceAdmin,
  if(!exact(r,old))return wait("US_SAAS_EXISTING_PROJECTION_REQUIRED");
  if(!renewable(old))return hold();
  if(r.owner_type==="master"&&["own_salon","existing_salon"].includes(r.precheck_result_json?.odoo_source_proof?.entry_mode))return wait("US_ODOO_MASTER_ROLE_COMMERCIAL_CONTRACT_HOLD");
- const policy=policyFor(r,env);
+ const policy=queue?.native?(env.TOTEM_US_ODOO_SAAS_RECONCILIATION_ENABLED==="true"&&env.TOTEM_US_ODOO_SAAS_ACTIVATION_ENABLED==="true"&&env.TOTEM_US_ODOO_SAAS_ACCESS_ENABLED==="true"?{version:"P03_V1_ODOO20"}:null):policyFor(r,env);
  if(!policy||old.provider_policy_version!==policy.version)return wait("US_SAAS_COMMERCIAL_POLICY_UNAPPROVED");
  // Network I/O precedes all SQL row locks.
- const evidence=await prepareUsPaidActivationEvidence(r,{env,createClient});
+ const evidence=queue?.native?nativeRenewalPaidEvidence(r):await prepareUsPaidActivationEvidence(r,{env,createClient});
  const paid=evidence?.status==="PAID_VERIFIED"&&evidence.canActivate===true;
  if(!paid)return {...wait(evidence?.reason||"ODOO_READBACK_UNAVAILABLE"),negativeDisposition:"US_SAAS_NEGATIVE_DISPOSITION_HOLD"};
  const db=await pool.connect();
@@ -104,9 +120,12 @@ async function reconcileOpening({pool,requestId,writeAudit,operator,sourceAdmin,
   if(!Number.isFinite(observed)||!Number.isFinite(now)||observed>now+1000||now-observed>10000||
     (current.provider_verified_at!=null&&observed<=ms(current.provider_verified_at)))throw fail("US_SAAS_RECONCILIATION_EVIDENCE_STALE");
   if(evidence.commercialPolicyVersion!==policy.version||ms(evidence.periodEndExclusiveUtc)<ms(current.current_period_end))throw fail("US_SAAS_RENEWAL_PERIOD_REGRESSION");
-  assertUsPaidEvidenceForLockedRequest(locked,evidence,clock);
+  if(queue?.native)await assertNativeRenewalTransaction(db,locked);
+  const assertEvidence=queue?.native?(request,paid,clock)=>{assertNativeRenewalEvidence(request,paid,clock);assertUsPaidEvidenceForLockedRequest(request,paid,clock);}:assertUsPaidEvidenceForLockedRequest;
+  assertEvidence(locked,evidence,clock);
   const transition=assertUsSaasPaidProjectionTransition(current,locked,evidence,clock,"RECONCILE");
-  const result=await persistUsSaasPaidProjection(db,locked,evidence,clock,assertUsPaidEvidenceForLockedRequest,{operation:"RECONCILE"});
+  if(queue?.native&&transition!=="RENEWAL")throw fail("NATIVE_RENEWAL_CYCLE_NOT_PROVEN");
+  const result=await persistUsSaasPaidProjection(db,locked,evidence,clock,assertEvidence,{operation:"RECONCILE"});
   if(id(result.id)!==id(current.id))throw fail("US_SAAS_RECONCILIATION_NEW_ROW_FORBIDDEN");
   const status="PAID_VERIFIED",eventType="owner_opening.odoo_paid_entitlement_reconciled";
   const data={billing_id:id(current.id),subscription_order_id:id(evidence.subscriptionOrderId),invoice_id:id(evidence.invoiceId),effective_from:evidence.periodStartUtc,effective_until:evidence.periodEndExclusiveUtc,commercial_policy_version:policy.version};
@@ -118,7 +137,7 @@ async function reconcileOpening({pool,requestId,writeAudit,operator,sourceAdmin,
   if(!auditId)throw fail("US_SAAS_RECONCILIATION_AUDIT_REQUIRED");
   if(queue)await assertQueue(db);
   // Last check after audit and lease work; rollback on stale or invalid proof.
-  assertUsPaidEvidenceForLockedRequest(locked,evidence,await readUsSaasTransactionClock(db));
+  assertEvidence(locked,evidence,await readUsSaasTransactionClock(db));
   await db.query("COMMIT");
   return {status,ownerId:id(locked.created_owner_id),ownerType:locked.owner_type,audit_event_id:auditId};
  }catch(e){await db.query("ROLLBACK").catch(()=>{});throw e;}

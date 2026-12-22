@@ -15,6 +15,7 @@ const CLAIM_SQL = `
     FROM public.async_jobs
     WHERE job_type = ANY($1::text[])
       AND attempts < max_attempts
+      AND (job_type<>'us_saas_reconcile' OR COALESCE(idempotency_key,'') NOT LIKE 'bridge2:%')
       AND (
         (status = 'pending' AND run_at <= (now() AT TIME ZONE 'UTC'))
         OR (status = 'processing' AND lease_until <= now())
@@ -37,11 +38,20 @@ const CLAIM_SQL = `
             job.attempts, job.max_attempts, job.lease_token
 `;
 
-async function claimNext(db, types, workerId, leaseMs) {
+// Native events are an exclusive subset of the existing queue. Generic
+// workers must never steal them, including historic lease-expiry recovery.
+const CLAIM_EXACT_NATIVE_RENEWAL_SQL=CLAIM_SQL
+  .replace("AND attempts < max_attempts","AND attempts=0 AND max_attempts=1 AND status='pending'")
+  .replace("AND (job_type<>'us_saas_reconcile' OR COALESCE(idempotency_key,'') NOT LIKE 'bridge2:%')",
+           "AND job_type='us_saas_reconcile' AND idempotency_key=$4 AND payload=$5::jsonb");
+
+async function claimNext(db, types, workerId, leaseMs, exactNativeRenewal = null) {
   const client = await db.connect();
   try {
     await client.query("BEGIN");
-    const { rows } = await client.query(CLAIM_SQL, [types, workerId, leaseMs]);
+    const { rows } = exactNativeRenewal
+      ? await client.query(CLAIM_EXACT_NATIVE_RENEWAL_SQL,[types,workerId,leaseMs,exactNativeRenewal.key,JSON.stringify(exactNativeRenewal.payload)])
+      : await client.query(CLAIM_SQL,[types,workerId,leaseMs]);
     await client.query("COMMIT");
     return rows[0] || null;
   } catch (error) {
@@ -52,7 +62,7 @@ async function claimNext(db, types, workerId, leaseMs) {
   }
 }
 
-async function resolveStaleExhausted(db, types) {
+async function resolveStaleExhausted(db, types, exactNativeRenewal = null) {
   // Never leave a max-attempts processing job stranded on an expired lease.
   await db.query(
     `UPDATE public.async_jobs
@@ -61,8 +71,10 @@ async function resolveStaleExhausted(db, types) {
          last_error = 'LEASE_EXPIRED_MAX_ATTEMPTS',
          updated_at = (now() AT TIME ZONE 'UTC')
      WHERE job_type = ANY($1::text[]) AND status = 'processing'
-       AND lease_until <= now() AND attempts >= max_attempts`,
-    [types],
+       AND lease_until <= now() AND attempts >= max_attempts${exactNativeRenewal ?
+         " AND job_type='us_saas_reconcile' AND idempotency_key=$2 AND payload=$3::jsonb AND max_attempts=1" :
+         " AND (job_type<>'us_saas_reconcile' OR COALESCE(idempotency_key,'') NOT LIKE 'bridge2:%')"}`,
+    exactNativeRenewal?[types,exactNativeRenewal.key,JSON.stringify(exactNativeRenewal.payload)]:[types],
   );
 }
 
@@ -185,10 +197,40 @@ export async function runQueueWorker({
   return result;
 }
 
+// One opt-in exact native RENEW queue selector, not a generic queue filter.
+// Only the authenticated bridge2 event dispatcher supplies this selector.
+const RENEW_PAYLOAD_KEYS=['request_id','bridge2_event_id','bridge2_revision','decision_id','claim_id','source_hash'];
+export function snapshotExactNativeRenewalSelector(jobType,exact){
+ if(jobType!=="us_saas_reconcile"||!exact||typeof exact!=="object"||Array.isArray(exact)||Object.keys(exact).length!==2||
+    !Object.hasOwn(exact,"key")||!Object.hasOwn(exact,"payload"))throw Error("NATIVE_RENEWAL_EXACT_SELECTOR_REQUIRED");
+ const p=exact.payload;
+ if(!p||typeof p!=="object"||Array.isArray(p)||Object.keys(p).length!==RENEW_PAYLOAD_KEYS.length||!RENEW_PAYLOAD_KEYS.every(k=>Object.hasOwn(p,k)))throw Error("NATIVE_RENEWAL_EXACT_PAYLOAD_REQUIRED");
+ const m=typeof p.bridge2_event_id==="string"?/^bridge2\/commercial\/([1-9][0-9]*)\/([1-9][0-9]*)\/([1-9][0-9]*)$/.exec(p.bridge2_event_id):null;
+ const bounded=n=>Number.isSafeInteger(Number(n))&&Number(n)>0&&Number(n)<=2147483647;
+ if(!m||!m.slice(1).every(bounded)||typeof p.request_id!=="string"||p.request_id!==m[1]||!Number.isSafeInteger(p.bridge2_revision)||p.bridge2_revision!==Number(m[3])||p.bridge2_revision<=1||
+    exact.key!==`bridge2:${p.bridge2_event_id}`||typeof p.decision_id!=="string"||!/^odoo-partial-reconcile:[1-9][0-9]*$/.test(p.decision_id)||
+    !bounded(p.decision_id.split(":")[1])||typeof p.claim_id!=="string"||!(/^[a-f0-9]{32}$/).test(p.claim_id)||typeof p.source_hash!=="string"||!(/^[a-f0-9]{64}$/).test(p.source_hash))throw Error("NATIVE_RENEWAL_EXACT_PAYLOAD_INVALID");
+ return Object.freeze({key:exact.key,payload:Object.freeze(Object.fromEntries(RENEW_PAYLOAD_KEYS.map(k=>[k,p[k]])))});
+}
+
+// Exact lease must be proven on the actual writer transaction. A pool or
+// auto-commit client cannot hold the lease row lock across these two reads.
+async function assertExactNativeRenewalLease(tx,db,job,workerId,selector,signal){
+ if(signal.aborted||tx===db||typeof tx?.query!=="function"||typeof tx?.release!=="function")throw Error("NATIVE_RENEWAL_TRANSACTION_LEASE_REQUIRED");
+ const before=await tx.query("SELECT pg_current_xact_id()::text AS xid");
+ const xid=before.rows.length===1?before.rows[0]?.xid:null;
+ if(typeof xid!=="string"||!/^\d+$/.test(xid))throw Error("NATIVE_RENEWAL_TRANSACTION_LEASE_REQUIRED");
+ const check=await tx.query(`SELECT id,pg_current_xact_id()::text AS xid FROM public.async_jobs
+   WHERE id=$1 AND lease_token=$2 AND lease_owner=$3 AND job_type='us_saas_reconcile' AND idempotency_key=$4 AND payload=$5::jsonb
+     AND status='processing' AND attempts=1 AND max_attempts=1 AND claimed_at IS NOT NULL AND lease_until>clock_timestamp() FOR UPDATE`,
+   [job.id,job.lease_token,workerId,selector.key,JSON.stringify(selector.payload)]);
+ if(signal.aborted||check.rows.length!==1||check.rows[0]?.xid!==xid)throw Error("NATIVE_RENEWAL_TRANSACTION_LEASE_LOST");
+}
+
 // Opt-in batch handler for one explicitly registered job type. Uses the SAME
 // claims, lease heartbeat, completion and retry paths; no new queue/table.
 export async function runQueueBatchWorker({db=pool,jobType,limit=50,leaseMs=60000,
- handler,workerId=randomUUID()}={}){
+ handler,workerId=randomUUID(),exactNativeRenewal=null}={}){
  if(!JOB_TYPE.test(jobType||"")||!Number.isInteger(limit)||limit<1||limit>50||
    !Number.isInteger(leaseMs)||leaseMs<1000||leaseMs>900000||
    typeof handler!=="function"||!db||typeof db.connect!=="function"||
@@ -196,15 +238,18 @@ export async function runQueueBatchWorker({db=pool,jobType,limit=50,leaseMs=6000
    throw Error("ASYNC_JOB_BATCH_CONTRACT_INVALID");
  const result={claimed:0,done:0,retried:0,failed:0,lost_lease:0},entries=[],runs=[];
  const types=[jobType];
- await resolveStaleExhausted(db,types);
+ const selector=exactNativeRenewal===null?null:snapshotExactNativeRenewalSelector(jobType,exactNativeRenewal);
+ if(selector&&limit!==1)throw Error("NATIVE_RENEWAL_EXACT_LIMIT_REQUIRED");
+ await resolveStaleExhausted(db,types,selector);
  let failure=null;
  try{
    for(let i=0;i<limit;i++){
-     const job=await claimNext(db,types,workerId,leaseMs);if(!job)break;
+     const job=await claimNext(db,types,workerId,leaseMs,selector);if(!job)break;
      result.claimed++;
      // Heartbeat starts immediately, even while the rest of the batch is claimed.
      const run=executeClaimed(db,job,(payload,{signal})=>new Promise((resolve,reject)=>{
        entries.push({payload,signal,resolve,reject,assertLease:async tx=>{
+         if(selector){await assertExactNativeRenewalLease(tx,db,job,workerId,selector,signal);return;}
          if(signal.aborted)throw Error("ASYNC_JOB_BATCH_LEASE_LOST");
          const check=await tx.query(
            "SELECT id FROM public.async_jobs WHERE id=$1 AND lease_token=$2 AND status='processing' AND lease_until>clock_timestamp() FOR UPDATE",

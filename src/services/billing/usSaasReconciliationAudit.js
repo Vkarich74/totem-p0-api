@@ -1,3 +1,5 @@
+import {assertUsP13RevocationAdmission} from "../provision/usCommercialWriterRelease.js";
+import {currentNativeRenewalReceipt,nativeRenewalAuditData} from '../../bridge2/nativeRenewalAuthority.mjs';
 // Fixed system principal for the existing public.audit_events table.
 // Schema evidence: 2026-11-16 production schema-only snapshot (core_user_id nullable).
 // The audit is part of the SAME caller transaction; never silently swallow failure.
@@ -28,7 +30,7 @@ export async function readUsSaasReconciliationAudit(db,{request,data}={}){
     [RECONCILED,JSON.stringify(identity)]);
   return r.rows[0]??null;
 }
-export async function writeSystemUsSaasReconciliationAudit(db,{request,admin,eventType,data={}}={}){
+export async function writeSystemUsSaasReconciliationAudit(db,{request,admin,eventType,data={},nativeP13Context=null}={}){
   if(!db||typeof db.query!=="function"||admin?.actor!==US_SAAS_SYSTEM_ACTOR.actor||
      admin.id!=null||admin.email!=null||!EVENTS.has(eventType)||!id(request?.id)||
      !["salon","master"].includes(request?.owner_type)||request?.source_namespace!=="odoo_online"||
@@ -37,9 +39,46 @@ export async function writeSystemUsSaasReconciliationAudit(db,{request,admin,eve
     request_id:id(request.id),owner_type:request.owner_type,status:request.status};
   if(eventType===RECONCILED){
     Object.assign(payload,renewalIdentity(request,data));
+    if(currentNativeRenewalReceipt()){
+      const metadata=nativeRenewalAuditData(request);
+      if(metadata.subscription_order_id!==payload.subscription_order_id||metadata.invoice_id!==payload.invoice_id||metadata.effective_from!==payload.effective_from||metadata.effective_until!==payload.effective_until)throw invalid();
+      Object.assign(payload,metadata);
+    }
   }else{
     if(typeof data.reason!=="string"||!/^ODOO_[A-Z0-9_]{1,75}$/.test(data.reason))throw invalid();
     payload.reason=data.reason;
+    if(data.reason==="ODOO_P13_PAID_CUTOFF"){
+      assertUsP13RevocationAdmission(nativeP13Context);
+      const {event,address,proof}=nativeP13Context;
+      const d=proof.decision,p=d.paid,disp=d.disposition;
+      if(event.kind!=="TERMINATE"||event.eventId!==data.bridge2_event_id||event.revision!==data.bridge2_revision||
+         address.request_id!==id(request.id)||address.subscription_order_id!==data.subscription_order_id||
+         p.invoiceId!==data.invoice_id||p.transactionId!==data.transaction_id||p.paymentId!==data.payment_id||
+         p.periodStartMs!==Date.parse(data.effective_from)||disp.cutoffMs!==Date.parse(data.effective_until)||
+         d.policy.version!==data.commercial_policy_version||d.source.hash!==data.source_hash||
+         d.agreement.approvalHash!==data.agreement_approval_hash||d.agreement.version!==data.agreement_version||
+         d.authorization.decisionId!==data.p13_decision_id||d.claim.claimId!==data.p13_claim_id||
+         disp.actorUid!==data.p13_actor_uid||disp.approvalMessageId!==data.p13_approval_message_id||
+         disp.approvedAtMs!==Date.parse(data.p13_approved_at))throw invalid();
+      Object.assign(payload,renewalIdentity(request,data));
+      if(!id(data.transaction_id)||!id(data.payment_id)||!id(data.bridge2_revision)||data.bridge2_revision<2||
+         data.bridge2_event_id!=="bridge2/commercial/"+id(request.id)+"/"+id(data.subscription_order_id)+"/"+id(data.bridge2_revision)||
+         typeof data.agreement_approval_hash!=="string"||!/^[a-f0-9]{64}$/.test(data.agreement_approval_hash)||
+         typeof data.source_hash!=="string"||!/^[a-f0-9]{64}$/.test(data.source_hash)||
+         typeof data.agreement_version!=="string"||!/^[A-Za-z0-9_.:/-]{1,120}$/.test(data.agreement_version)||
+         !id(data.p13_approval_message_id)||data.p13_decision_id!=="odoo-p13-mail-message:"+id(data.p13_approval_message_id)||
+         typeof data.p13_claim_id!=="string"||!/^[a-f0-9]{32}$/.test(data.p13_claim_id)||
+         !id(data.p13_actor_uid)||id(data.p13_actor_uid)<=2||!id(data.prior_audit_event_id)||
+         !Number.isFinite(Date.parse(data.p13_approved_at))||Date.parse(data.p13_approved_at)>=Date.parse(data.effective_until))
+        throw invalid();
+      Object.assign(payload,{transaction_id:id(data.transaction_id),payment_id:id(data.payment_id),
+        bridge2_event_id:data.bridge2_event_id,bridge2_revision:id(data.bridge2_revision),
+        agreement_approval_hash:data.agreement_approval_hash,agreement_version:data.agreement_version,source_hash:data.source_hash,
+        p13_decision_id:data.p13_decision_id,p13_claim_id:data.p13_claim_id,
+        p13_approval_message_id:id(data.p13_approval_message_id),p13_actor_uid:id(data.p13_actor_uid),
+        p13_approved_at:new Date(data.p13_approved_at).toISOString(),prior_audit_event_id:id(data.prior_audit_event_id)});
+    }
+
   }
   const r=await db.query("INSERT INTO public.audit_events(event_type,actor,core_user_id,data) VALUES($1,$2,NULL,$3::jsonb) RETURNING id",
     [eventType,US_SAAS_SYSTEM_ACTOR.actor,JSON.stringify(payload)]);

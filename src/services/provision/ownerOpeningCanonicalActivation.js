@@ -1,3 +1,4 @@
+import {currentNativeInitialReceipt,assertNativeInitialSource,nativeInitialPaidEvidence,nativeInitialAuditData,NATIVE_INITIAL_ACTOR} from "../../bridge2/nativeInitialAuthority.mjs";
 import {assertUsCommercialWriterReleased} from "./usCommercialWriterRelease.js";
 import {assertManualG3RequestReceipt,isScopedUsOdooRequest} from "./usG3ManualRequestReceipt.js";
 import {kgSharedMasterProof,assertKgSharedMasterActivation} from "./kgSharedMasterIdentity.js";
@@ -20,6 +21,11 @@ function positive(value) {
 }
 
 export function assertUsPaidEvidenceForLockedRequest(request, evidence, now) {
+  const native=currentNativeInitialReceipt();
+  if(native){
+    const expected=nativeInitialPaidEvidence(request,new Date(now).getTime());
+    if(!evidence||!Object.keys(expected).every(k=>evidence[k]===expected[k]))throw fail('NATIVE_INITIAL_PAID_RECEIPT_MISMATCH');
+  }
   if (!evidence || evidence.status !== "PAID_VERIFIED" ||
       evidence.canActivate !== true) {
     throw fail("US_ODOO_PAID_ENTITLEMENT_REQUIRED");
@@ -106,7 +112,14 @@ export async function activateOwnerOpeningCanonical({
       throw fail("OWNER_OPENING_REQUEST_STATUS_INVALID");
     }
 
-    if(market==="US"&&assertManualG3RequestReceipt(current,sourceReceipt,{purpose:"activate",admin:sourceAdmin})!==true)
+    const native=currentNativeInitialReceipt();
+    if(native){
+      if(admin!==NATIVE_INITIAL_ACTOR||current.owner_type!=='salon')throw fail('NATIVE_INITIAL_ACTOR_REQUIRED');
+      assertNativeInitialSource(current);
+    }
+    // R10 exact server receipt is distinct from a real Admin command; original
+    // Admin branch still requires its original signed source/session unchanged.
+    if(market==="US"&&!native&&assertManualG3RequestReceipt(current,sourceReceipt,{purpose:"activate",admin:sourceAdmin})!==true)
       throw fail("US_G3_ACTIVATION_FRESH_SOURCE_REQUIRED");
     if(kgSharedMasterProof(current)){
       if(market!=="KG")throw fail("KG_SHARED_MASTER_MARKET_MISMATCH");
@@ -160,6 +173,7 @@ export async function activateOwnerOpeningCanonical({
       data: {
         created_owner_id: positive(current.created_owner_id),
         owner_activation: ownerActivation,
+        ...(native?nativeInitialAuditData(request):{}),
         ...(sharedAuthority ? {
           shared_salon_subscription:true,salon_owner_id:sharedAuthority.salonId,
           principal_auth_user_id:sharedAuthority.principalAuthUserId,
