@@ -121,7 +121,7 @@ app.use(express.json({verify(req,res,buf){
   if(req.method==="POST"&&/^\/internal\/admin\/open-owner\/(?:odoo-intake|requests\/[0-9]+\/(?:approve|provision|activate|send-email|resend-email|manual-command\/prepare))\/?$/.test(String(req.originalUrl||req.url||"").split("?")[0]))
     req.usG3RawBody=Buffer.from(buf);
 }}));
-mountBridge2ProductionProbe(app);
+mountBridge2ProductionProbe(app,process.env,pool);
 app.use(cookieParser());
 app.use(isolateExec39Bearer);
 

@@ -11,7 +11,7 @@ function scoped(request,address){
   created_owner_id:address?.cabinet_id,created_auth_user_id:address?.auth_user_id};
  return Object.entries(checks).every(([k,v])=>Number.isSafeInteger(v)&&v>0&&Number(request?.[k])===v)&&
   Number(request?.source_company_id)===4&&Number(request?.source_website_id)===5&&
-  request?.source_namespace==="odoo_online"&&request?.owner_type==="salon"&&
+  request?.source_namespace==="odoo_online"&&request?.owner_type===address.owner_type&&["salon","master"].includes(address.owner_type)&&
   request?.source_request_id==="odoo-us-partner-"+address.partner_id&&request?.source_request_id===address.source_key;
 }
 
@@ -21,6 +21,14 @@ export function bindBridge2ExistingExecutor({pool, readTrusted, readAuthorizedAd
  if(typeof pool?.query!=="function"||typeof readTrusted!=="function")
   throw TypeError("BRIDGE2_COMMERCIAL_NATIVE_SCOPE_UNBOUND");
  return Object.freeze({
+  // In TEST, independently read the native Core source and stock access only.
+  // Do not call the historical SaaS financial reader, claim payment or grant access.
+  async readNativeCommitted(address){
+   const native=await readTrusted(address);
+   if(native?.verified!==true||!scoped(native.request,address))return pending('CANONICAL_SOURCE_UNVERIFIED');
+   const access=await getUsSaasAccess(pool,{ownerType:address.owner_type,ownerId:address.cabinet_id,policy:readUsSaasProjectionPolicy(),lock:false});
+   return Object.freeze({status:'HOLD',paid:null,access});
+  },
   async read(address){
    const native=await readTrusted(address);
    if(native?.verified!==true||!scoped(native.request,address))return pending("CANONICAL_SOURCE_UNVERIFIED");

@@ -1,4 +1,7 @@
 // Production transport readiness only: no subscription, no binding, no writer.
+import {bindBridge2NativeExchange} from "./nativeProductionExchange.mjs";
+import {bindBridge2ExistingExecutor} from "./existingCommercialExecutor.mjs";
+import {bindUsCommercialWriterAuthority,withUsCommercialWriterAdmission} from "../services/provision/usCommercialWriterRelease.js";
 import {createHmac,timingSafeEqual} from "node:crypto";
 import {commercialWriterRelease} from "../services/provision/usCommercialWriterRelease.js";
 const operation="bridge2.commercial.result.v1";
@@ -18,17 +21,29 @@ function closed(){
  const g=commercialWriterRelease();
  return g.activation===false&&g.projection_write===false&&g.welcome===false&&g.role_operations===false;
 }
-export function mountBridge2ProductionProbe(app,env=process.env){
+export function mountBridge2ProductionProbe(app,env=process.env,pool=null){
  if(env.BRIDGE2_PROD_PROBE_ENABLED!=="true")return false;
  if(env.NODE_ENV!=="production"||!closed()||!(/^[0-9a-f]{64}$/.test(env.BRIDGE2_PROD_HMAC_KEY??"")))throw Error("BRIDGE2_PRODUCTION_PROBE_NOT_ADMITTED");
  const key=Buffer.from(env.BRIDGE2_PROD_HMAC_KEY,"hex");
  const mac=(purpose,raw)=>createHmac("sha256",key).update(purpose+":").update(raw).digest();
  const seen=new Map();
- app.post(endpoint,(req,res)=>{
+ // Existing executor, never a second writer. Fresh native Core source is read
+ // by the stock executor independently of the authenticated Odoo proof.
+ const executor=pool?bindBridge2ExistingExecutor({pool,readTrusted:async a=>{
+   const q=await pool.query('SELECT id,status,source_partner_id,created_owner_id,created_auth_user_id,source_company_id,source_website_id,source_namespace,source_request_id,owner_type FROM public.owner_opening_requests WHERE id=$1 LIMIT 2',[a.request_id]);
+   return {verified:q.rows.length===1,request:q.rows[0]??null};
+ }}):null;
+ // The actual TEST readback verifier deliberately lacks native Admin and
+ // financial authority. Binding does not imply mutation permission.
+ if(executor)bindUsCommercialWriterAuthority({verifyNativeAdmission:async ()=>({verified:false,paymentMode:'TEST'})});
+ const native=executor?bindBridge2NativeExchange({key,pool,readAccess:async address=>(await executor.readNativeCommitted(address)).access,
+  executeExisting:async (event,address,proof)=>withUsCommercialWriterAdmission({event,address,proof},()=>executor.execute(event.kind,address,null))}):null;
+ app.post(endpoint,async(req,res)=>{
   res.set("Cache-Control","no-store");
   try{
    if(!closed()||Object.keys(req.query??{}).length!==0||!req.is("application/json"))invalid();
    const f=req.body;
+   if(native){const n=await native(f);if(n)return res.json(n);}
    if(!exact(f,["payload","signature"]))invalid();
    const raw=decode(f.payload,2048), signature=decode(f.signature,43), expected=mac("bridge2-production-probe-request-v1",raw);
    if(signature.length!==expected.length||!timingSafeEqual(signature,expected))invalid();

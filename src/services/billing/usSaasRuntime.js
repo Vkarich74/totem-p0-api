@@ -5,7 +5,7 @@ import {setTimeout as delay} from "node:timers/promises";
 import {createUsOdooReadOnlyClient} from "./usOdooReadOnlyClient.js";
 import {isUsOdooServicePeriodPolicy} from "./usOdooPaidEntitlement.js";
 import {reconcileUsSaasOpeningFromQueue} from "./usSaasReconciliation.js";
-import {commercialWriterRelease} from "../provision/usCommercialWriterRelease.js";
+import {commercialWriterRelease,usCommercialRuntimeBound} from "../provision/usCommercialWriterRelease.js";
 import {readUsSaasRuntimeHealth} from "./usSaasRuntimeMonitoring.js";
 
 const FLAGS=["TOTEM_US_ODOO_SAAS_RUNTIME_ENABLED","TOTEM_US_ODOO_SAAS_RUNTIME_RELEASE_APPROVED",
@@ -17,7 +17,11 @@ const err=()=>Error("US_SAAS_RUNTIME_PROVIDER_STOP");
 const safeLog=(logger,event,data)=>{try{logger(event,data);}catch{}};
 const defaultLogger=(event,data)=>console.info(event,JSON.stringify(data));
 export function usSaasRuntimeGate(env){
- if(commercialWriterRelease().projection_write!==true||!FLAGS.every(k=>env[k]==="true"))return "HOLD";
+ if(!FLAGS.every(k=>env[k]==="true"))return "HOLD";
+ // R6 Production uses committed Odoo-origin Bridge2 exchange, not historical SaaS pull.
+ // No autonomous queue permission follows from a bound readback capability.
+ if(usCommercialRuntimeBound())return "NATIVE_EVENT_READBACK_ONLY";
+ if(commercialWriterRelease().projection_write!==true)return "HOLD";
  let p,url;try{p=JSON.parse(env.TOTEM_US_ODOO_SAAS_COMMERCIAL_POLICY_JSON||"");url=new URL(env.TOTEM_US_ODOO_URL);}catch{return "CONFIG_INVALID";}
  if(url.origin!=="https://totem-platform.odoo.com"||url.pathname!=="/"||url.search||url.hash||url.username||url.password||
    env.TOTEM_US_ODOO_DB!=="totem-platform"||
