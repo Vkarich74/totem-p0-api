@@ -17,17 +17,17 @@ function addressMatches(a,e){return exact(a,addrKeys)&&IDs.every(k=>positive(a[k
 // native witness against the actual independent Core source before considering paid evidence.
 export function verifyNativeDecision(v,event,address,request,now=Date.now()){
  const d=v?.decision,source=d?.source,paid=d?.paid,stored=request?.precheck_result_json?.odoo_source_proof;
- if(!exact(d,['status','source','paid','durableClaim'])||typeof d.durableClaim!=='boolean')return {verified:false,reason:'NATIVE_DECISION_NOT_AVAILABLE'};
+ if(!(exact(d,['status','source','paid','durableClaim'])||d&&['status','source','paid','durableClaim'].every(k=>Object.hasOwn(d,k))&&Object.keys(d).every(k=>['status','source','paid','durableClaim','policy','settlement','authorization','agreement','disposition'].includes(k)))||typeof d.durableClaim!=='boolean')return {verified:false,reason:'NATIVE_DECISION_NOT_AVAILABLE'};
  if(!exact(source,['witnessId','leadId','revision','hash'])||!positive(source.witnessId)||!positive(source.leadId)||!['1','2'].includes(source.revision)||!/^[a-f0-9]{64}$/.test(source.hash)||Number(stored?.native_witness_id)!==source.witnessId||Number(stored?.odoo_lead_id)!==source.leadId||stored?.source_revision!==source.revision||stored?.source_hash!==source.hash||Number(stored?.source_partner_id)!==address.partner_id||stored?.source_request_id!==address.source_key||request?.precheck_result_json?.normalized?.market_code!=='US')return {verified:false,reason:'NATIVE_SOURCE_SEAL_UNVERIFIED'};
  if(!['TEST_PAID_MATCHED_OBSERVED','LIVE_PAID_MATCHED_OBSERVED'].includes(d.status))return {verified:false,reason:d.status};
  const pkeys=['invoiceId','transactionId','paymentId','orderId','partnerId','currency','amountMinor','providerId','sandbox','periodStartMs','periodEndMs','paidMatched'];
- if(!exact(paid,pkeys)||!['invoiceId','transactionId','paymentId','orderId','partnerId','amountMinor'].every(k=>positive(paid[k]))||paid.orderId!==address.subscription_order_id||paid.partnerId!==address.partner_id||paid.providerId!==32||paid.currency!=='USD'||paid.paidMatched!==true||typeof paid.sandbox!=='boolean'||!Number.isSafeInteger(paid.periodStartMs)||!Number.isSafeInteger(paid.periodEndMs)||paid.periodStartMs>=paid.periodEndMs||event.kind==='EXPIRE'&&now<paid.periodEndMs||event.kind!=='EXPIRE'&&(now<paid.periodStartMs||now>=paid.periodEndMs))return {verified:false,reason:'NATIVE_PAID_MATCHED_DECISION_UNVERIFIED'};
+ if(!(exact(paid,pkeys)||exact(paid,[...pkeys,'renewedFromOrderId']))||!['invoiceId','transactionId','paymentId','orderId','partnerId','amountMinor'].every(k=>positive(paid[k]))||paid.orderId!==address.subscription_order_id||paid.partnerId!==address.partner_id||paid.providerId!==32||paid.currency!=='USD'||paid.paidMatched!==true||typeof paid.sandbox!=='boolean'||!Number.isSafeInteger(paid.periodStartMs)||!Number.isSafeInteger(paid.periodEndMs)||paid.periodStartMs>=paid.periodEndMs||event.kind==='EXPIRE'&&now<paid.periodEndMs||event.kind!=='EXPIRE'&&(now<paid.periodStartMs||now>=paid.periodEndMs))return {verified:false,reason:'NATIVE_PAID_MATCHED_DECISION_UNVERIFIED'};
  if(v.stripeMode==='TEST'&&paid.sandbox===true&&d.status==='TEST_PAID_MATCHED_OBSERVED'&&d.durableClaim===false)return {verified:false,observed:true,reason:'STRIPE_TEST_NO_COMMERCIAL_ACTIVATION'};
  if(v.stripeMode!=='LIVE'||paid.sandbox!==false||d.status!=='LIVE_PAID_MATCHED_OBSERVED'||d.durableClaim!==true||!['INITIAL','RENEW','EXPIRE'].includes(event.kind))return {verified:false,reason:'NATIVE_FINANCIAL_OR_CLAIM_AUTHORITY_UNVERIFIED'};
- return Object.freeze({verified:true,observed:true,reason:'NATIVE_LIVE_DECISION_OBSERVED',source:Object.freeze({...source}),paid:Object.freeze({...paid})});
+ return Object.freeze({verified:false,observed:true,reason:'NATIVE_ADMIN_AND_FINANCIAL_AUTHORITY_REQUIRED'});
 }
 function unpack(f){if(!exact(f,['payload','signature'])||typeof f.payload!=='string'||f.payload.length>3800||!(/^[A-Za-z0-9_-]+$/.test(f.payload))||typeof f.signature!=='string'||!(/^[A-Za-z0-9_-]{43}$/.test(f.signature)))fail();const raw=Buffer.from(f.payload,'base64url'),sig=Buffer.from(f.signature,'base64url');if(raw.toString('base64url')!==f.payload||sig.toString('base64url')!==f.signature)return fail();return {raw,sig};}
-export function bindBridge2NativeExchange({key,pool,readAccess,executeExisting=null,clock=Date.now}={}){
+export function bindBridge2NativeExchange({key,pool,readAccess,executeExisting=null,readCommittedResult=null,clock=Date.now}={}){
  if(!Buffer.isBuffer(key)||key.length!==32||typeof pool?.query!=='function'||typeof readAccess!=='function')throw Error('BRIDGE2_NATIVE_READERS_UNBOUND');
  const pending=new Map(),seen=new Map();
  const sign=(purpose,raw)=>createHmac('sha256',key).update(`bridge2-production-${purpose}-v1:`).update(raw).digest();
@@ -41,16 +41,43 @@ export function bindBridge2NativeExchange({key,pool,readAccess,executeExisting=n
    const p=JSON.parse(raw.toString('utf8'));if(!scope(p)||!Number.isSafeInteger(p.at)||Math.abs(now-p.at)>10000||!nonce(p.nonce))fail();clean(now);
    if(seen.has(p.nonce)||seen.size>=1024)fail();seen.set(p.nonce,now+30000);
    if(purpose==='native-event-request'){
-     if(!exact(p,[...keys,'kind','at','nonce','event'])||!['NATIVE_EVENT','NATIVE_MONITOR'].includes(p.kind))fail();const e=p.event;
-     const monitor=p.kind==='NATIVE_MONITOR';
+     if(!exact(p,[...keys,'kind','at','nonce','event'])||!['NATIVE_EVENT','NATIVE_MONITOR','NATIVE_BINDING_DISCOVERY','NATIVE_EVENT_RESOLVE','NATIVE_RUNTIME_STATUS'].includes(p.kind))fail();const e=p.event;
+          const monitor=p.kind==='NATIVE_MONITOR',discovery=p.kind==='NATIVE_BINDING_DISCOVERY',resolve=p.kind==='NATIVE_EVENT_RESOLVE',runtime=p.kind==='NATIVE_RUNTIME_STATUS';
+     const dk=['orderId','partnerId','requestId','cabinetId','sourceKey','sourceRevision','sourceHash','witnessId','leadId','ownerType'];
+     if(discovery&&(!exact(e,dk)||!['orderId','partnerId','requestId','cabinetId','witnessId','leadId'].every(k=>positive(e[k]))||e.sourceKey!==`odoo-us-partner-${e.partnerId}`||!['1','2'].includes(e.sourceRevision)||!/^[a-f0-9]{64}$/.test(e.sourceHash)||!['salon','master'].includes(e.ownerType)))fail();
+     if(runtime&&e!==null)fail();
+     if(resolve&&e===null)fail();
      if(monitor&&(!exact(e,['metric','fromMs','toMs'])||e.metric!=='K30'||!windowOk(e.fromMs,e.toMs,now)))fail();
      const ready=e===null;
-     if(!monitor&&!ready&&(!exact(e,['kind','streamId','eventId','revision','subscriptionOrderId','sourcePartnerId'])||!kinds.has(e.kind)||!positive(e.revision)||!positive(e.subscriptionOrderId)||!positive(e.sourcePartnerId)||typeof e.streamId!=='string'||!new RegExp(`^bridge2/commercial/[1-9][0-9]{0,9}/${e.subscriptionOrderId}$`).test(e.streamId)||e.eventId!==`${e.streamId}/${e.revision}`))fail();
-     if(pending.size>=256)fail();const challenge=randomBytes(16).toString('hex'),eventHash=createHash('sha256').update(raw).digest('hex');pending.set(challenge,{event:e,monitor,eventHash,expires:now+20000});
+     if(!monitor&&!discovery&&!ready&&(!exact(e,['kind','streamId','eventId','revision','subscriptionOrderId','sourcePartnerId'])||!kinds.has(e.kind)||!positive(e.revision)||!positive(e.subscriptionOrderId)||!positive(e.sourcePartnerId)||typeof e.streamId!=='string'||!new RegExp(`^bridge2/commercial/[1-9][0-9]{0,9}/${e.subscriptionOrderId}$`).test(e.streamId)||e.eventId!==`${e.streamId}/${e.revision}`))fail();
+     if(pending.size>=256)fail();const challenge=randomBytes(16).toString('hex'),eventHash=createHash('sha256').update(raw).digest('hex');pending.set(challenge,{event:e,monitor,discovery,resolve,runtime,eventHash,expires:now+20000});
      return reply('native-challenge-reply',{kind:'NATIVE_READ_CHALLENGE',at:now,nonce:p.nonce,challenge,eventHash});
    }
    if(!exact(p,[...keys,'kind','nonce','at','challenge','eventHash','proof'])||p.kind!=='NATIVE_READ'||!nonce(p.challenge))fail();
    const c=pending.get(p.challenge);if(!c||c.eventHash!==p.eventHash)fail();pending.delete(p.challenge);
+   if(c.runtime){
+     const v=p.proof;
+     if(!exact(v,['db','stripeMode','catalog','bindingCount'])||v.db!==SCOPE.odooDb||!['TEST','LIVE','UNKNOWN'].includes(v.stripeMode)||!Number.isSafeInteger(v.bindingCount)||v.bindingCount<0||!Array.isArray(v.catalog)||v.catalog.length!==2)fail();
+     const ck=['ownerType','templateId','variantId','ruleId','planId','pricelistId','currencyId','billingPeriodUnit','billingPeriodValue','priceMinor'];
+     const expected={salon:[32,23],master:[33,24]};
+     const catOk=new Set(v.catalog.map(x=>x.ownerType)).size===2&&v.catalog.every(x=>exact(x,ck)&&expected[x.ownerType]&&x.templateId===expected[x.ownerType][0]&&x.variantId===x.templateId&&x.ruleId===expected[x.ownerType][1]&&x.planId===6&&x.pricelistId===6&&x.currencyId===1&&x.billingPeriodUnit==='month'&&x.billingPeriodValue===1&&x.priceMinor===100);
+     if(!catOk)fail();
+     const columns=['provider_namespace','provider_company_id','provider_website_id','provider_partner_id','provider_source_request_id','provider_subscription_order_id','provider_invoice_id','provider_policy_version','provider_verified_at','provider_revoked_at'];
+     const q=await pool.query(`SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='billing_subscriptions' AND column_name=ANY($1::text[])`,[columns]);
+     const found=new Set(q.rows.map(x=>x.column_name));
+     const src=await pool.query("SELECT EXISTS(SELECT 1 FROM public.owner_opening_requests WHERE source_namespace='odoo_online' AND source_company_id=4 AND source_website_id=5) AS observed");
+     const result={status:'NATIVE_RUNTIME_STATUS_OBSERVED',runtimeBound:true,executorReaderBound:typeof readAccess==='function',stockReconcileHandlerPresent:typeof executeExisting==='function',catalogVerified:true,bindingCount:v.bindingCount,coreSourceExists:src.rows[0]?.observed===true,projectionColumnsRequired:columns.length,projectionColumnsPresent:columns.filter(x=>found.has(x)).length,stripeMode:v.stripeMode,commercialMutationReady:false,authorityRequired:true,reason:'NATIVE_ADMIN_AND_FINANCIAL_AUTHORITY_REQUIRED'};
+     return reply('native-result-reply',{kind:'NATIVE_RESULT',at:clock(),nonce:p.nonce,challenge:p.challenge,eventHash:p.eventHash,result});
+   }
+   if(c.discovery){
+     const e=c.event,v=p.proof,d=v?.discovery,dk=Object.keys(e);
+     if(!exact(v,['db','discovery'])||v.db!==SCOPE.odooDb||!exact(d,[...dk,'status','loginEnabled','templateId','variantId','planId','companyId','siteId','currency'])||!dk.every(k=>d[k]===e[k])||d.status!=='draft'||d.loginEnabled!==false||d.companyId!==4||d.siteId!==5||d.currency!=='USD'||d.planId!==6||d.templateId!==(e.ownerType==='salon'?32:33)||d.variantId!==d.templateId)fail();
+     const q=await pool.query(`SELECT r.id,r.created_owner_id,r.created_auth_user_id,r.precheck_result_json,r.status,r.slug_final,u.enabled,u.role FROM public.owner_opening_requests r JOIN public.auth_users u ON u.id=r.created_auth_user_id WHERE r.id=$1 AND r.created_owner_id=$2 AND r.source_partner_id=$3 AND r.source_company_id=4 AND r.source_website_id=5 AND r.source_namespace='odoo_online' AND r.source_request_id=$4 AND r.owner_type=$5 AND r.status='provisioned' LIMIT 2`,[e.requestId,e.cabinetId,e.partnerId,e.sourceKey,e.ownerType]);
+     const row=q.rows.length===1?q.rows[0]:null,s=row?.precheck_result_json?.odoo_source_proof,auth=Number(row?.created_auth_user_id);
+     const verified=!!row&&positive(auth)&&row.enabled===false&&row.role===(e.ownerType==='salon'?'salon_admin':'master')&&typeof row.slug_final==='string'&&/^[a-z0-9-]{1,100}$/.test(row.slug_final)&&row.precheck_result_json?.normalized?.market_code==='US'&&row.precheck_result_json?.odoo_source_revocation==null&&Number(s?.native_witness_id)===e.witnessId&&Number(s?.odoo_lead_id)===e.leadId&&s?.source_revision===e.sourceRevision&&s?.source_hash===e.sourceHash&&Number(s?.source_partner_id)===e.partnerId&&s?.source_request_id===e.sourceKey&&!(e.ownerType==='master'&&['own_salon','existing_salon'].includes(s?.entry_mode));
+     const result=verified?{status:'NATIVE_BINDING_DISCOVERED',...e,authUserId:auth,slug:row.slug_final}:{status:'HOLD',reason:'CANONICAL_DRAFT_AUTHORITY_UNVERIFIED'};
+     return reply('native-result-reply',{kind:'NATIVE_RESULT',at:clock(),nonce:p.nonce,challenge:p.challenge,eventHash:p.eventHash,result});
+   }
    if(c.monitor){
      const v=p.proof,e=c.event;
      if(!exact(v,['db','metric','fromMs','toMs','unknownReceiptCount'])||v.db!==SCOPE.odooDb||v.metric!==e.metric||v.fromMs!==e.fromMs||v.toMs!==e.toMs||!Number.isSafeInteger(v.unknownReceiptCount)||v.unknownReceiptCount<0)fail();
@@ -59,6 +86,14 @@ export function bindBridge2NativeExchange({key,pool,readAccess,executeExisting=n
      return reply('native-result-reply',{kind:'NATIVE_RESULT',at:clock(),nonce:p.nonce,challenge:p.challenge,eventHash:p.eventHash,result:{status:'NATIVE_MONITOR_OBSERVED',metric:e.metric,fromMs:e.fromMs,toMs:e.toMs,observed:{coreReconciliationAuditCount:n,odooUnknownReceiptCount:v.unknownReceiptCount},completeness:false,incidentClosureCount:null}});
    }
    const v=p.proof;if(!(exact(v,['db','stripeMode','bindingCount','binding','receiptStatus'])||exact(v,['db','stripeMode','bindingCount','binding','receiptStatus','decision']))||v.db!==SCOPE.odooDb||!['TEST','UNKNOWN','LIVE'].includes(v.stripeMode)||!Number.isSafeInteger(v.bindingCount)||v.bindingCount<0)fail();
+   if(c.resolve){
+     const e=c.event,b=v.binding;let result={status:'UNKNOWN',reason:'NATIVE_COMMITTED_EFFECT_UNVERIFIED',eventId:e.eventId,revision:e.revision,committed:false};
+     if(b!==null&&exact(b,['address','lastRevision','active'])&&b.active===true&&addressMatches(b.address,e)&&Number.isSafeInteger(b.lastRevision)&&b.lastRevision<=e.revision&&typeof readCommittedResult==='function'){
+       const found=await readCommittedResult(e,b.address,v);
+       if(found&&['ACTIVE_CONFIRMED','INACTIVE_CONFIRMED'].includes(found.status)&&found.committed===true&&found.eventId===e.eventId&&found.revision===e.revision&&addressMatches(found.address,e)&&Object.keys(b.address).every(k=>found.address[k]===b.address[k])&&positive(found.auditEventId))result=found;
+     }
+     return reply('native-result-reply',{kind:'NATIVE_RESULT',at:clock(),nonce:p.nonce,challenge:p.challenge,eventHash:p.eventHash,result});
+   }
    let result={status:'HOLD',reason:'NATIVE_BINDING_MISSING',access:'NOT_READ',eventId:c.event?.eventId??null,revision:c.event?.revision??null};
    if(c.event===null){if(v.binding!==null||v.receiptStatus!==null||(v.decision!=null))fail();const q=await pool.query('SELECT current_database() AS db, EXISTS (SELECT 1 FROM public.owner_opening_requests WHERE source_company_id=4 AND source_website_id=5) AS core_source_exists');if(!q.rows?.[0]?.db)fail();result={status:'NATIVE_READERS_CONNECTED',reason:v.stripeMode==='TEST'?'STRIPE_TEST_NO_COMMERCIAL_ACTIVATION':'COMMERCIAL_AUTHORITY_NOT_ADMITTED',bindingCount:v.bindingCount,coreSourceExists:q.rows[0].core_source_exists===true};}
    else if(v.binding!==null){const b=v.binding;if(!exact(b,['address','lastRevision','active'])||b.active!==true||!addressMatches(b.address,c.event)||!Number.isSafeInteger(b.lastRevision)||b.lastRevision<0||!(v.receiptStatus===null||['WAIT','HOLD','UNKNOWN','REJECTED'].includes(v.receiptStatus)))fail();
@@ -72,8 +107,8 @@ export function bindBridge2NativeExchange({key,pool,readAccess,executeExisting=n
        verifyNativeDiagnostic:async (lookup,event)=>{
          const q=await pool.query('SELECT id,precheck_result_json,status FROM public.owner_opening_requests WHERE id=$1 AND source_partner_id=$2 AND created_owner_id=$3 AND created_auth_user_id=$4 AND source_company_id=4 AND source_website_id=5 AND source_namespace=$5 AND source_request_id=$6 AND owner_type=$7 LIMIT 2',[a.request_id,a.partner_id,a.cabinet_id,a.auth_user_id,'odoo_online',a.source_key,a.owner_type]);
          let observed='NOT_READ',reason='CANONICAL_CORE_SOURCE_UNVERIFIED';
-         if(q.rows.length===1){const access=await readAccess(a);observed=access?.access_state==='active'?'ACTIVE_OBSERVED':access?.access_state==='blocked'?'BLOCKED_OBSERVED':'UNKNOWN';reason=v.stripeMode==='TEST'?'STRIPE_TEST_NO_COMMERCIAL_ACTIVATION':'NATIVE_ADMIN_AND_FINANCIAL_AUTHORITY_REQUIRED';
-                    const decision=verifyNativeDecision(v,e,a,q.rows[0],clock());
+         if(q.rows.length===1){const decision=verifyNativeDecision(v,e,a,q.rows[0],clock());const access=await readAccess(a,decision);observed=access?.access_state==='active'?'ACTIVE_OBSERVED':access?.access_state==='blocked'?'BLOCKED_OBSERVED':'UNKNOWN';reason=v.stripeMode==='TEST'?'STRIPE_TEST_NO_COMMERCIAL_ACTIVATION':'NATIVE_ADMIN_AND_FINANCIAL_AUTHORITY_REQUIRED';
+
           reason=v.decision===undefined&&v.stripeMode==='TEST'?'STRIPE_TEST_NO_COMMERCIAL_ACTIVATION':decision.reason;
           if(decision.verified===true&&b.lastRevision<e.revision&&typeof executeExisting==='function'){
             // The adapter cannot generate Admin authority. It can hand the authenticated
@@ -85,6 +120,7 @@ export function bindBridge2NativeExchange({key,pool,readAccess,executeExisting=n
        }});
      const diagnostic=await handle({kind:e.kind,stream_id:e.streamId,event_id:e.eventId,revision:e.revision,subscription_order_id:e.subscriptionOrderId,source_partner_id:e.sourcePartnerId},subject);
      result={...result,status:diagnostic.status,reason:diagnostic.reason,access:diagnostic.access??'NOT_READ'};
+     if(v.decision){const observedStatus=x=>typeof x==='string'&&/^[A-Z0-9_]{1,100}$/.test(x)?x:'UNKNOWN';result.decisionStatus=observedStatus(v.decision.status);if(v.decision.agreement)result.agreementStatus=observedStatus(v.decision.agreement.status);if(v.decision.disposition)result.dispositionStatus=observedStatus(v.decision.disposition.status);}
    }
    return reply('native-result-reply',{kind:'NATIVE_RESULT',at:clock(),nonce:p.nonce,challenge:p.challenge,eventHash:p.eventHash,result});
  };

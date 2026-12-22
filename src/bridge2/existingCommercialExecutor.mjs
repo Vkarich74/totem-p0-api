@@ -1,6 +1,6 @@
 // Bridge2 routes into the existing US commercial authority; no new writer.
 import {activateUsAdminRequest} from "../routes/internal/usAdminCommercialRoutes.js";
-import {prepareUsPaidActivationEvidence} from "../services/provision/usPaidOwnerOpeningGate.js";
+import {prepareUsPaidActivationEvidence,readUsNativePaidObservation} from "../services/provision/usPaidOwnerOpeningGate.js";
 import {getUsSaasAccess,readUsSaasProjectionPolicy} from "../services/billing/usSaasEntitlementProjection.js";
 import {reconcileUsSaasOpening} from "../services/billing/usSaasReconciliation.js";
 import {assertUsCommercialWriterReleased} from "../services/provision/usCommercialWriterRelease.js";
@@ -23,11 +23,11 @@ export function bindBridge2ExistingExecutor({pool, readTrusted, readAuthorizedAd
  return Object.freeze({
   // In TEST, independently read the native Core source and stock access only.
   // Do not call the historical SaaS financial reader, claim payment or grant access.
-  async readNativeCommitted(address){
+  async readNativeCommitted(address,observation=null){
    const native=await readTrusted(address);
    if(native?.verified!==true||!scoped(native.request,address))return pending('CANONICAL_SOURCE_UNVERIFIED');
    const access=await getUsSaasAccess(pool,{ownerType:address.owner_type,ownerId:address.cabinet_id,policy:readUsSaasProjectionPolicy(),lock:false});
-   return Object.freeze({status:'HOLD',paid:null,access});
+   return Object.freeze({status:'HOLD',paid:readUsNativePaidObservation(native.request,observation),access});
   },
   async read(address){
    const native=await readTrusted(address);

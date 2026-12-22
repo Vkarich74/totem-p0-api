@@ -155,3 +155,12 @@ export async function prepareUsPaidActivationEvidence(request, {
     return WAIT("US_ODOO_PAID_READBACK_UNAVAILABLE");
   }
 }
+
+// Native Bridge2 independently verified payment observations are not commercial
+// evidence. No historic SaaS RPC is necessary to report a native WAIT/HOLD.
+// Even a structurally valid observation cannot create PAID_VERIFIED.
+export function readUsNativePaidObservation(request,observation){
+ if(!request||request.source_namespace!=='odoo_online'||Number(request.source_company_id)!==4||Number(request.source_website_id)!==5)return WAIT('US_ODOO_NATIVE_SOURCE_UNVERIFIED');
+ const reason=typeof observation?.reason==='string'&&/^[A-Z0-9_]{1,100}$/.test(observation.reason)?observation.reason:'NATIVE_ADMIN_AND_FINANCIAL_AUTHORITY_REQUIRED';
+ return Object.freeze({...WAIT(reason),nativeObservation:observation?.observed===true});
+}
