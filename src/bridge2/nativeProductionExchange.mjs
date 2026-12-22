@@ -42,16 +42,16 @@ export function bindBridge2NativeExchange({key,pool,readAccess,executeExisting=n
    const p=JSON.parse(raw.toString('utf8'));if(!scope(p)||!Number.isSafeInteger(p.at)||Math.abs(now-p.at)>10000||!nonce(p.nonce))fail();clean(now);
    if(seen.has(p.nonce)||seen.size>=1024)fail();seen.set(p.nonce,now+30000);
    if(purpose==='native-event-request'){
-     if(!exact(p,[...keys,'kind','at','nonce','event'])||!['NATIVE_EVENT','NATIVE_MONITOR','NATIVE_BINDING_DISCOVERY','NATIVE_EVENT_RESOLVE','NATIVE_RUNTIME_STATUS'].includes(p.kind))fail();const e=p.event;
-          const monitor=p.kind==='NATIVE_MONITOR',discovery=p.kind==='NATIVE_BINDING_DISCOVERY',resolve=p.kind==='NATIVE_EVENT_RESOLVE',runtime=p.kind==='NATIVE_RUNTIME_STATUS';
+     if(!exact(p,[...keys,'kind','at','nonce','event'])||!['NATIVE_EVENT','NATIVE_MONITOR','NATIVE_BINDING_DISCOVERY','NATIVE_EVENT_RESOLVE','NATIVE_RUNTIME_STATUS','NATIVE_EVENT_VALIDATE'].includes(p.kind))fail();const e=p.event;
+          const monitor=p.kind==='NATIVE_MONITOR',discovery=p.kind==='NATIVE_BINDING_DISCOVERY',resolve=p.kind==='NATIVE_EVENT_RESOLVE',validate=p.kind==='NATIVE_EVENT_VALIDATE',runtime=p.kind==='NATIVE_RUNTIME_STATUS';
      const dk=['orderId','partnerId','requestId','cabinetId','sourceKey','sourceRevision','sourceHash','witnessId','leadId','ownerType'];
      if(discovery&&(!exact(e,dk)||!['orderId','partnerId','requestId','cabinetId','witnessId','leadId'].every(k=>positive(e[k]))||e.sourceKey!==`odoo-us-partner-${e.partnerId}`||!['1','2'].includes(e.sourceRevision)||!/^[a-f0-9]{64}$/.test(e.sourceHash)||!['salon','master'].includes(e.ownerType)))fail();
      if(runtime&&e!==null)fail();
-     if(resolve&&e===null)fail();
+     if((resolve||validate)&&e===null)fail();
      if(monitor&&(!exact(e,['metric','fromMs','toMs'])||e.metric!=='K30'||!windowOk(e.fromMs,e.toMs,now)))fail();
      const ready=e===null;
      if(!monitor&&!discovery&&!ready&&(!exact(e,['kind','streamId','eventId','revision','subscriptionOrderId','sourcePartnerId'])||!kinds.has(e.kind)||!positive(e.revision)||!positive(e.subscriptionOrderId)||!positive(e.sourcePartnerId)||typeof e.streamId!=='string'||!new RegExp(`^bridge2/commercial/[1-9][0-9]{0,9}/${e.subscriptionOrderId}$`).test(e.streamId)||e.eventId!==`${e.streamId}/${e.revision}`))fail();
-     if(pending.size>=256)fail();const challenge=randomBytes(16).toString('hex'),eventHash=createHash('sha256').update(raw).digest('hex');pending.set(challenge,{event:e,monitor,discovery,resolve,runtime,eventHash,expires:now+20000});
+     if(pending.size>=256)fail();const challenge=randomBytes(16).toString('hex'),eventHash=createHash('sha256').update(raw).digest('hex');pending.set(challenge,{event:e,monitor,discovery,resolve,validate,runtime,eventHash,expires:now+20000});
      return reply('native-challenge-reply',{kind:'NATIVE_READ_CHALLENGE',at:now,nonce:p.nonce,challenge,eventHash});
    }
    if(!exact(p,[...keys,'kind','nonce','at','challenge','eventHash','proof'])||p.kind!=='NATIVE_READ'||!nonce(p.challenge))fail();
@@ -87,6 +87,17 @@ export function bindBridge2NativeExchange({key,pool,readAccess,executeExisting=n
      return reply('native-result-reply',{kind:'NATIVE_RESULT',at:clock(),nonce:p.nonce,challenge:p.challenge,eventHash:p.eventHash,result:{status:'NATIVE_MONITOR_OBSERVED',metric:e.metric,fromMs:e.fromMs,toMs:e.toMs,observed:{coreReconciliationAuditCount:n,odooUnknownReceiptCount:v.unknownReceiptCount},completeness:false,incidentClosureCount:null}});
    }
    const v=p.proof;if(!(exact(v,['db','stripeMode','bindingCount','binding','receiptStatus'])||exact(v,['db','stripeMode','bindingCount','binding','receiptStatus','decision']))||v.db!==SCOPE.odooDb||!['TEST','UNKNOWN','LIVE'].includes(v.stripeMode)||!Number.isSafeInteger(v.bindingCount)||v.bindingCount<0)fail();
+   if(c.validate){
+     // Explicit future handoff, never enters the existing executor callback.
+     const e=c.event,b=v.binding;let result={status:'HOLD',reason:'NATIVE_BINDING_UNVERIFIED',eventId:e.eventId,revision:e.revision,protectedDecisionVerified:false,exactLeaseObserved:false,writerAuthorized:false,committed:false};
+     if(b!==null&&exact(b,['address','lastRevision','active'])&&b.active===true&&addressMatches(b.address,e)&&Number.isSafeInteger(b.lastRevision)&&e.revision===b.lastRevision+1){
+       const a=b.address,q=await pool.query('SELECT id,precheck_result_json,status FROM public.owner_opening_requests WHERE id=$1 AND source_partner_id=$2 AND created_owner_id=$3 AND created_auth_user_id=$4 AND source_company_id=4 AND source_website_id=5 AND source_namespace=$5 AND source_request_id=$6 AND owner_type=$7 LIMIT 2',[a.request_id,a.partner_id,a.cabinet_id,a.auth_user_id,'odoo_online',a.source_key,a.owner_type]);
+       if(q.rows.length===1){const checked=verifyProtectedNativeDecision(v,e,a,q.rows[0],clock());result.protectedDecisionVerified=checked.valid===true;result.reason=checked.reason;
+          if(checked.valid===true){if(e.kind==='RENEW'){const lease=await readExactNativeReconciliationLease(pool,e,a,checked);result.exactLeaseObserved=lease.valid===true;result.reason=lease.reason;}else result.reason='NATIVE_SERVER_AUTHORITY_CONTRACT_REQUIRED';}}
+       else result.reason='CANONICAL_CORE_SOURCE_UNVERIFIED';
+     }
+     return reply('native-result-reply',{kind:'NATIVE_RESULT',at:clock(),nonce:p.nonce,challenge:p.challenge,eventHash:p.eventHash,result});
+   }
    if(c.resolve){
      const e=c.event,b=v.binding;let result={status:'UNKNOWN',reason:'NATIVE_COMMITTED_EFFECT_UNVERIFIED',eventId:e.eventId,revision:e.revision,committed:false};
      if(b!==null&&exact(b,['address','lastRevision','active'])&&b.active===true&&addressMatches(b.address,e)&&Number.isSafeInteger(b.lastRevision)&&b.lastRevision<=e.revision&&typeof readCommittedResult==='function'){
