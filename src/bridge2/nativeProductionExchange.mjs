@@ -2,6 +2,7 @@
 // Read-only by design: a transport HMAC is not an Admin command or paid evidence.
 import {createHash,createHmac,randomBytes,timingSafeEqual} from 'node:crypto';
 import {createBridge2ProductionResultHandler} from './commercialProductionAdapter.mjs';
+import {verifyProtectedNativeDecision,readExactNativeReconciliationLease} from './nativeProtectedDecision.mjs';
 const SCOPE=Object.freeze({operation:'bridge2.commercial.result.v1',principal:'bridge2-prod-odoo-co4-site5',odooDb:'ee20_ch240_prod',companyId:4,siteId:5});
 const exact=(o,k)=>o&&typeof o==='object'&&!Array.isArray(o)&&Object.keys(o).length===k.length&&k.every(x=>Object.hasOwn(o,x));
 const keys=Object.keys(SCOPE),scope=p=>keys.every(k=>p[k]===SCOPE[k]);
@@ -17,7 +18,7 @@ function addressMatches(a,e){return exact(a,addrKeys)&&IDs.every(k=>positive(a[k
 // native witness against the actual independent Core source before considering paid evidence.
 export function verifyNativeDecision(v,event,address,request,now=Date.now()){
  const d=v?.decision,source=d?.source,paid=d?.paid,stored=request?.precheck_result_json?.odoo_source_proof;
- if(!(exact(d,['status','source','paid','durableClaim'])||d&&['status','source','paid','durableClaim'].every(k=>Object.hasOwn(d,k))&&Object.keys(d).every(k=>['status','source','paid','durableClaim','policy','settlement','authorization','agreement','disposition'].includes(k)))||typeof d.durableClaim!=='boolean')return {verified:false,reason:'NATIVE_DECISION_NOT_AVAILABLE'};
+ if(!(exact(d,['status','source','paid','durableClaim'])||d&&['status','source','paid','durableClaim'].every(k=>Object.hasOwn(d,k))&&Object.keys(d).every(k=>['status','source','paid','durableClaim','policy','settlement','authorization','agreement','disposition','claim'].includes(k)))||typeof d.durableClaim!=='boolean')return {verified:false,reason:'NATIVE_DECISION_NOT_AVAILABLE'};
  if(!exact(source,['witnessId','leadId','revision','hash'])||!positive(source.witnessId)||!positive(source.leadId)||!['1','2'].includes(source.revision)||!/^[a-f0-9]{64}$/.test(source.hash)||Number(stored?.native_witness_id)!==source.witnessId||Number(stored?.odoo_lead_id)!==source.leadId||stored?.source_revision!==source.revision||stored?.source_hash!==source.hash||Number(stored?.source_partner_id)!==address.partner_id||stored?.source_request_id!==address.source_key||request?.precheck_result_json?.normalized?.market_code!=='US')return {verified:false,reason:'NATIVE_SOURCE_SEAL_UNVERIFIED'};
  if(!['TEST_PAID_MATCHED_OBSERVED','LIVE_PAID_MATCHED_OBSERVED'].includes(d.status))return {verified:false,reason:d.status};
  const pkeys=['invoiceId','transactionId','paymentId','orderId','partnerId','currency','amountMinor','providerId','sandbox','periodStartMs','periodEndMs','paidMatched'];
@@ -107,19 +108,30 @@ export function bindBridge2NativeExchange({key,pool,readAccess,executeExisting=n
        verifyNativeDiagnostic:async (lookup,event)=>{
          const q=await pool.query('SELECT id,precheck_result_json,status FROM public.owner_opening_requests WHERE id=$1 AND source_partner_id=$2 AND created_owner_id=$3 AND created_auth_user_id=$4 AND source_company_id=4 AND source_website_id=5 AND source_namespace=$5 AND source_request_id=$6 AND owner_type=$7 LIMIT 2',[a.request_id,a.partner_id,a.cabinet_id,a.auth_user_id,'odoo_online',a.source_key,a.owner_type]);
          let observed='NOT_READ',reason='CANONICAL_CORE_SOURCE_UNVERIFIED';
+         let protectedProof=null,lease=null;
          if(q.rows.length===1){const decision=verifyNativeDecision(v,e,a,q.rows[0],clock());const access=await readAccess(a,decision);observed=access?.access_state==='active'?'ACTIVE_OBSERVED':access?.access_state==='blocked'?'BLOCKED_OBSERVED':'UNKNOWN';reason=v.stripeMode==='TEST'?'STRIPE_TEST_NO_COMMERCIAL_ACTIVATION':'NATIVE_ADMIN_AND_FINANCIAL_AUTHORITY_REQUIRED';
 
           reason=v.decision===undefined&&v.stripeMode==='TEST'?'STRIPE_TEST_NO_COMMERCIAL_ACTIVATION':decision.reason;
+          // R9 genuine protected approval / claim observation is separately checked.
+          // It never lifts the writer guard and does not create or claim a queue job.
+          if(v.decision?.authorization!=null||v.decision?.claim!=null){
+            protectedProof=verifyProtectedNativeDecision(v,e,a,q.rows[0],clock());
+            if(protectedProof.valid===true){
+              if(e.kind==='RENEW'){lease=await readExactNativeReconciliationLease(pool,e,a,protectedProof);reason=lease.reason;}
+              else reason='NATIVE_SERVER_AUTHORITY_CONTRACT_REQUIRED';
+            }else reason=protectedProof.reason;
+          }
           if(decision.verified===true&&b.lastRevision<e.revision&&typeof executeExisting==='function'){
             // The adapter cannot generate Admin authority. It can hand the authenticated
             // committed proof to the existing executor; admission is separate.
             try{await executeExisting(e,a,v,decision);}catch{reason='NATIVE_ADMIN_COMMAND_REQUIRED';}
           }
          }
-         return {kind:event.kind,stream_id:event.stream_id,event_id:event.event_id,revision:event.revision,address:lookup.address,dispatch:false,canActivate:false,status:b.lastRevision>=e.revision?'HOLD':'WAIT',reason,access:observed};
+         return {kind:event.kind,stream_id:event.stream_id,event_id:event.event_id,revision:event.revision,address:lookup.address,dispatch:false,canActivate:false,status:b.lastRevision>=e.revision?'HOLD':'WAIT',reason,access:observed,...(protectedProof?{protectedDecisionVerified:protectedProof.valid===true,exactLeaseObserved:lease?.valid===true,writerAuthorized:false}: {})};
        }});
      const diagnostic=await handle({kind:e.kind,stream_id:e.streamId,event_id:e.eventId,revision:e.revision,subscription_order_id:e.subscriptionOrderId,source_partner_id:e.sourcePartnerId},subject);
      result={...result,status:diagnostic.status,reason:diagnostic.reason,access:diagnostic.access??'NOT_READ'};
+     if(Object.hasOwn(diagnostic,'protectedDecisionVerified')){result.protectedDecisionVerified=diagnostic.protectedDecisionVerified;result.exactLeaseObserved=diagnostic.exactLeaseObserved;result.writerAuthorized=false;}
      if(v.decision){const observedStatus=x=>typeof x==='string'&&/^[A-Z0-9_]{1,100}$/.test(x)?x:'UNKNOWN';result.decisionStatus=observedStatus(v.decision.status);if(v.decision.agreement)result.agreementStatus=observedStatus(v.decision.agreement.status);if(v.decision.disposition)result.dispositionStatus=observedStatus(v.decision.disposition.status);}
    }
    return reply('native-result-reply',{kind:'NATIVE_RESULT',at:clock(),nonce:p.nonce,challenge:p.challenge,eventHash:p.eventHash,result});
