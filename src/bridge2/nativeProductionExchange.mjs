@@ -2,7 +2,7 @@
 // Read-only by design: a transport HMAC is not an Admin command or paid evidence.
 import {createHash,createHmac,randomBytes,timingSafeEqual} from 'node:crypto';
 import {createBridge2ProductionResultHandler} from './commercialProductionAdapter.mjs';
-import {verifyProtectedNativeDecision,readExactNativeReconciliationLease} from './nativeProtectedDecision.mjs';
+import {verifyProtectedNativeDecision,readExactNativeReconciliationLease,readExactNativeRenewalRoot} from './nativeProtectedDecision.mjs';
 const SCOPE=Object.freeze({operation:'bridge2.commercial.result.v1',principal:'bridge2-prod-odoo-co4-site5',odooDb:'ee20_ch240_prod',companyId:4,siteId:5});
 const exact=(o,k)=>o&&typeof o==='object'&&!Array.isArray(o)&&Object.keys(o).length===k.length&&k.every(x=>Object.hasOwn(o,x));
 const keys=Object.keys(SCOPE),scope=p=>keys.every(k=>p[k]===SCOPE[k]);
@@ -42,20 +42,29 @@ export function bindBridge2NativeExchange({key,pool,readAccess,executeExisting=n
    const p=JSON.parse(raw.toString('utf8'));if(!scope(p)||!Number.isSafeInteger(p.at)||Math.abs(now-p.at)>10000||!nonce(p.nonce))fail();clean(now);
    if(seen.has(p.nonce)||seen.size>=1024)fail();seen.set(p.nonce,now+30000);
    if(purpose==='native-event-request'){
-     if(!exact(p,[...keys,'kind','at','nonce','event'])||!['NATIVE_EVENT','NATIVE_MONITOR','NATIVE_BINDING_DISCOVERY','NATIVE_EVENT_RESOLVE','NATIVE_RUNTIME_STATUS','NATIVE_EVENT_VALIDATE'].includes(p.kind))fail();const e=p.event;
-          const monitor=p.kind==='NATIVE_MONITOR',discovery=p.kind==='NATIVE_BINDING_DISCOVERY',resolve=p.kind==='NATIVE_EVENT_RESOLVE',validate=p.kind==='NATIVE_EVENT_VALIDATE',runtime=p.kind==='NATIVE_RUNTIME_STATUS';
+     if(!exact(p,[...keys,'kind','at','nonce','event'])||!['NATIVE_EVENT','NATIVE_MONITOR','NATIVE_BINDING_DISCOVERY','NATIVE_EVENT_RESOLVE','NATIVE_RUNTIME_STATUS','NATIVE_EVENT_VALIDATE','NATIVE_AUTHORITY_STATUS'].includes(p.kind))fail();const e=p.event;
+          const monitor=p.kind==='NATIVE_MONITOR',discovery=p.kind==='NATIVE_BINDING_DISCOVERY',resolve=p.kind==='NATIVE_EVENT_RESOLVE',validate=p.kind==='NATIVE_EVENT_VALIDATE',runtime=p.kind==='NATIVE_RUNTIME_STATUS',authorityStatus=p.kind==='NATIVE_AUTHORITY_STATUS';
      const dk=['orderId','partnerId','requestId','cabinetId','sourceKey','sourceRevision','sourceHash','witnessId','leadId','ownerType'];
      if(discovery&&(!exact(e,dk)||!['orderId','partnerId','requestId','cabinetId','witnessId','leadId'].every(k=>positive(e[k]))||e.sourceKey!==`odoo-us-partner-${e.partnerId}`||!['1','2'].includes(e.sourceRevision)||!/^[a-f0-9]{64}$/.test(e.sourceHash)||!['salon','master'].includes(e.ownerType)))fail();
-     if(runtime&&e!==null)fail();
+     if((runtime||authorityStatus)&&e!==null)fail();
      if((resolve||validate)&&e===null)fail();
      if(monitor&&(!exact(e,['metric','fromMs','toMs'])||e.metric!=='K30'||!windowOk(e.fromMs,e.toMs,now)))fail();
      const ready=e===null;
      if(!monitor&&!discovery&&!ready&&(!exact(e,['kind','streamId','eventId','revision','subscriptionOrderId','sourcePartnerId'])||!kinds.has(e.kind)||!positive(e.revision)||!positive(e.subscriptionOrderId)||!positive(e.sourcePartnerId)||typeof e.streamId!=='string'||!new RegExp(`^bridge2/commercial/[1-9][0-9]{0,9}/${e.subscriptionOrderId}$`).test(e.streamId)||e.eventId!==`${e.streamId}/${e.revision}`))fail();
-     if(pending.size>=256)fail();const challenge=randomBytes(16).toString('hex'),eventHash=createHash('sha256').update(raw).digest('hex');pending.set(challenge,{event:e,monitor,discovery,resolve,validate,runtime,eventHash,expires:now+20000});
+     if(pending.size>=256)fail();const challenge=randomBytes(16).toString('hex'),eventHash=createHash('sha256').update(raw).digest('hex');pending.set(challenge,{event:e,monitor,discovery,resolve,validate,runtime,authorityStatus,eventHash,expires:now+20000});
      return reply('native-challenge-reply',{kind:'NATIVE_READ_CHALLENGE',at:now,nonce:p.nonce,challenge,eventHash});
    }
    if(!exact(p,[...keys,'kind','nonce','at','challenge','eventHash','proof'])||p.kind!=='NATIVE_READ'||!nonce(p.challenge))fail();
    const c=pending.get(p.challenge);if(!c||c.eventHash!==p.eventHash)fail();pending.delete(p.challenge);
+   if(c.authorityStatus){
+     const v=p.proof;if(!exact(v,['db','stripeMode','bindingCount','protectedClaimCount'])||v.db!==SCOPE.odooDb||!['TEST','LIVE','UNKNOWN'].includes(v.stripeMode)||!Number.isSafeInteger(v.bindingCount)||v.bindingCount<0||!Number.isSafeInteger(v.protectedClaimCount)||v.protectedClaimCount<0||v.protectedClaimCount>v.bindingCount)fail();
+     const columns=['id','job_type','payload','idempotency_key','status','attempts','max_attempts','lease_owner','lease_token','lease_until','claimed_at'];
+     const q=await pool.query("SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='async_jobs' AND column_name=ANY($1::text[])",[columns]);
+     const found=new Set(q.rows.map(r=>r.column_name));
+     const l=await pool.query("SELECT count(*)::text AS n FROM public.async_jobs WHERE job_type='us_saas_reconcile' AND idempotency_key='bridge2:'||(payload->>'bridge2_event_id') AND payload ?& ARRAY['request_id','bridge2_event_id','bridge2_revision','decision_id','claim_id','source_hash'] AND jsonb_typeof(payload)='object' AND payload-ARRAY['request_id','bridge2_event_id','bridge2_revision','decision_id','claim_id','source_hash']='{}'::jsonb AND payload->>'bridge2_event_id' ~ '^bridge2/commercial/[1-9][0-9]*/[1-9][0-9]*/[1-9][0-9]*$' AND split_part(payload->>'bridge2_event_id','/',3)=payload->>'request_id' AND split_part(payload->>'bridge2_event_id','/',5)=payload->>'bridge2_revision' AND payload->>'claim_id' ~ '^[a-f0-9]{32}$' AND payload->>'source_hash' ~ '^[a-f0-9]{64}$' AND status='processing' AND attempts=1 AND max_attempts=1 AND lease_owner IS NOT NULL AND lease_token IS NOT NULL AND claimed_at IS NOT NULL AND lease_until>clock_timestamp()");
+     const count=Number(l.rows[0]?.n);if(!Number.isSafeInteger(count)||count<0)fail();
+     return reply('native-result-reply',{kind:'NATIVE_RESULT',at:clock(),nonce:p.nonce,challenge:p.challenge,eventHash:p.eventHash,result:{status:'NATIVE_AUTHORITY_STATUS_OBSERVED',protectedDecisionValidatorBound:typeof verifyProtectedNativeDecision==='function',exactLeaseReaderBound:typeof readExactNativeReconciliationLease==='function',leaseColumnsRequired:columns.length,leaseColumnsPresent:columns.filter(x=>found.has(x)).length,exactEventLeaseCount:count,bindingCount:v.bindingCount,protectedClaimCount:v.protectedClaimCount,stripeMode:v.stripeMode,writerAuthorized:false,commercialMutationReady:false}});
+   }
    if(c.runtime){
      const v=p.proof;
      if(!exact(v,['db','stripeMode','catalog','bindingCount'])||v.db!==SCOPE.odooDb||!['TEST','LIVE','UNKNOWN'].includes(v.stripeMode)||!Number.isSafeInteger(v.bindingCount)||v.bindingCount<0||!Array.isArray(v.catalog)||v.catalog.length!==2)fail();
@@ -93,7 +102,7 @@ export function bindBridge2NativeExchange({key,pool,readAccess,executeExisting=n
      if(b!==null&&exact(b,['address','lastRevision','active'])&&b.active===true&&addressMatches(b.address,e)&&Number.isSafeInteger(b.lastRevision)&&e.revision===b.lastRevision+1){
        const a=b.address,q=await pool.query('SELECT id,precheck_result_json,status FROM public.owner_opening_requests WHERE id=$1 AND source_partner_id=$2 AND created_owner_id=$3 AND created_auth_user_id=$4 AND source_company_id=4 AND source_website_id=5 AND source_namespace=$5 AND source_request_id=$6 AND owner_type=$7 LIMIT 2',[a.request_id,a.partner_id,a.cabinet_id,a.auth_user_id,'odoo_online',a.source_key,a.owner_type]);
        if(q.rows.length===1){const checked=verifyProtectedNativeDecision(v,e,a,q.rows[0],clock());result.protectedDecisionVerified=checked.valid===true;result.reason=checked.reason;
-          if(checked.valid===true){if(e.kind==='RENEW'){const lease=await readExactNativeReconciliationLease(pool,e,a,checked);result.exactLeaseObserved=lease.valid===true;result.reason=lease.reason;}else result.reason='NATIVE_SERVER_AUTHORITY_CONTRACT_REQUIRED';}}
+          if(checked.valid===true){if(e.kind==='RENEW'){const root=await readExactNativeRenewalRoot(pool,e,a,checked);result.priorRootVerified=root.valid===true;result.reason=root.reason;if(root.valid===true){const lease=await readExactNativeReconciliationLease(pool,e,a,checked);result.exactLeaseObserved=lease.valid===true;result.reason=lease.reason;}}else result.reason='NATIVE_SERVER_AUTHORITY_CONTRACT_REQUIRED';}}
        else result.reason='CANONICAL_CORE_SOURCE_UNVERIFIED';
      }
      return reply('native-result-reply',{kind:'NATIVE_RESULT',at:clock(),nonce:p.nonce,challenge:p.challenge,eventHash:p.eventHash,result});
@@ -128,7 +137,7 @@ export function bindBridge2NativeExchange({key,pool,readAccess,executeExisting=n
           if(v.decision?.authorization!=null||v.decision?.claim!=null){
             protectedProof=verifyProtectedNativeDecision(v,e,a,q.rows[0],clock());
             if(protectedProof.valid===true){
-              if(e.kind==='RENEW'){lease=await readExactNativeReconciliationLease(pool,e,a,protectedProof);reason=lease.reason;}
+              if(e.kind==='RENEW'){const root=await readExactNativeRenewalRoot(pool,e,a,protectedProof);reason=root.reason;if(root.valid===true){lease=await readExactNativeReconciliationLease(pool,e,a,protectedProof);reason=lease.reason;}}
               else reason='NATIVE_SERVER_AUTHORITY_CONTRACT_REQUIRED';
             }else reason=protectedProof.reason;
           }
