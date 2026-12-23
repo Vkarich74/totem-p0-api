@@ -1,4 +1,4 @@
-import {createHash,timingSafeEqual} from "node:crypto";
+import {createHash,timingSafeEqual,randomUUID} from "node:crypto";
 import pg from "./usWatchdogPinnedPg.cjs";
 import * as monitor from "../../services/billing/usSaasRuntimeMonitoring.js";
 
@@ -40,7 +40,24 @@ export function createUsWatchdogSnapshot({enabled,readerHash,read,readHandoff=nu
     finally{busy=false;}
   };
 }
-export async function readFixedSnapshot({route,pem,database,credentialProvider,expectedMode}){
+let t14InFlight=0;
+// Existing Railway runtime log, one start and terminal record per admitted
+// read attempt. No credentials, request data, DB values or new polling.
+export async function readFixedSnapshot(options){
+  const id=randomUUID(), start=performance.now(), inFlight=++t14InFlight;
+  const emit=(phase,extra)=>{try{console.info("US_EXEC28_RPC",JSON.stringify({lane:"T14_PINNED_DB",attemptId:id,phase,inFlight:t14InFlight,...extra}));}catch{}};
+  emit("START",{inFlight});
+  let outcome="ERROR";
+  try{
+    const result=await readFixedSnapshotNative(options);
+    outcome="OK";return result;
+  }catch(e){
+    const code=typeof e?.code==="string"?e.code:e?.message;
+    if(["TLS_CONNECT_TIMEOUT","CONNECT_DEADLINE","SOURCE_DEADLINE","57014","QUERY_TIMEOUT"].includes(code))outcome="TIMEOUT";
+    throw e;
+  }finally{emit("END",{outcome,elapsed_ms:Math.round((performance.now()-start)*1000)/1000});--t14InFlight;}
+}
+async function readFixedSnapshotNative({route,pem,database,credentialProvider,expectedMode}){
   if(!["HOLD","ACTIVE"].includes(expectedMode))throw Error("MODE_DENIED");
   const client=await pg.connectClient(route,pem,{user:ROLE,database},credentialProvider);
   let timer;
