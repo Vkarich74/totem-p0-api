@@ -61,7 +61,7 @@ const app = express();
 mountBridge2ProductionOff();
 app.set("trust proxy", 1);
 app.locals.redis = redis;
-mountUsWatchdogSnapshot(app);
+mountUsWatchdogSnapshot(app,process.env,pool);
 
 /* ================= CORS ================= */
 
