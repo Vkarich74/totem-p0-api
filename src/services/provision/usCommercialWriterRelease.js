@@ -1,3 +1,4 @@
+import {nativeP14IngressBound,withNativeP14Receipt,currentNativeP14Receipt,assertNativeP14Scope} from '../../bridge2/nativeP14Authority.mjs';
 import {nativeP13IngressBound,withNativeP13Receipt,currentNativeP13Receipt,assertNativeP13Scope} from "../../bridge2/nativeP13Authority.mjs";
 import {withNativeRenewalReceipt,currentNativeRenewalReceipt} from '../../bridge2/nativeRenewalAuthority.mjs';
 import {withNativeInitialReceipt,currentNativeInitialReceipt,nativeInitialIngressBound} from "../../bridge2/nativeInitialAuthority.mjs";
@@ -8,6 +9,7 @@ const operationScope = new AsyncLocalStorage();
 let native=null;
 let initialBound=false;
 let p13Bound=false;
+let p14Bound=false;
 const denied={contract:'us_g5_t3_t4_t5_v1',release:'HOLD',activation:false,welcome:false,projection_write:false,role_operations:false,policy:'UNAPPROVED',source_receipt:'ACTIVATION_WELCOME_CONTRACT_REQUIRED',migration:'NOT_AUTHORIZED'};
 const codes={activation:'US_G3_COMMERCIAL_ACTIVATION_RELEASE_HOLD',welcome:'US_G3_WELCOME_RELEASE_HOLD',projection:'US_SAAS_PROJECTION_RELEASE_HOLD',role:'US_ROLE_CONTEXT_HOLD'};
 const kinds=new Set(['INITIAL','RENEW','EXPIRE','TERMINATE','RESTORE']);
@@ -69,3 +71,10 @@ export function assertUsCommercialWriterReleased(operation){
  if(a&&a.validUntilMs>Date.now()&&allowed[operation]?.includes(a.kind))return;
  const code=codes[operation]||'US_COMMERCIAL_OPERATION_INVALID';throw Object.assign(Error(code),{code,status:409});
 }
+export function bindNativeP14Executor(){if(p14Bound||!nativeP14IngressBound())throw Error('NATIVE_P14_ALREADY_BOUND');p14Bound=true;}
+export async function withNativeP14WriterAdmission(receipt,work){
+ if(!p14Bound||typeof work!=='function')throw Object.assign(Error('NATIVE_P14_EXECUTOR_UNBOUND'),{status:409});
+ return withNativeP14Receipt(receipt,()=>{const r=currentNativeP14Receipt();if(!r||r.event.kind!=='RESTORE')throw Object.assign(Error('NATIVE_P14_AUTHORITY_REQUIRED'),{status:409});
+ return operationScope.run(Object.freeze({kind:'RESTORE',address:r.address,validUntilMs:r.validUntilMs,nativeP14:true}),work);});
+}
+export function assertUsP14RestoreAdmission({event,address,proof}={}){const a=operationScope.getStore();if(!a||a.kind!=='RESTORE'||a.nativeP14!==true||a.validUntilMs<=Date.now())throw Object.assign(Error('NATIVE_P14_RESTORE_AUTHORITY_REQUIRED'),{status:409});return assertNativeP14Scope(event,address,proof);}

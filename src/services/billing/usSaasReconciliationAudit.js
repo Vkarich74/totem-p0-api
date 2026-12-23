@@ -1,3 +1,4 @@
+import {assertUsP14RestoreAdmission} from '../provision/usCommercialWriterRelease.js';
 import {assertUsP13RevocationAdmission} from "../provision/usCommercialWriterRelease.js";
 import {currentNativeRenewalReceipt,nativeRenewalAuditData} from '../../bridge2/nativeRenewalAuthority.mjs';
 // Fixed system principal for the existing public.audit_events table.
@@ -5,7 +6,7 @@ import {currentNativeRenewalReceipt,nativeRenewalAuditData} from '../../bridge2/
 // The audit is part of the SAME caller transaction; never silently swallow failure.
 export const US_SAAS_SYSTEM_ACTOR = Object.freeze({actor:"system:us_saas_reconciliation"});
 const RECONCILED="owner_opening.odoo_paid_entitlement_reconciled";
-const EVENTS = new Set([RECONCILED,"owner_opening.odoo_entitlement_revoked"]);
+const EVENTS = new Set([RECONCILED,"owner_opening.odoo_entitlement_revoked","owner_opening.odoo_entitlement_restored"]);
 function invalid(){const e=new Error("US_SAAS_SYSTEM_AUDIT_CONTRACT_INVALID");e.code=e.message;return e;}
 // PostgreSQL bigint may arrive as a canonical decimal string; reject coercion.
 const id=x=>{
@@ -30,7 +31,7 @@ export async function readUsSaasReconciliationAudit(db,{request,data}={}){
     [RECONCILED,JSON.stringify(identity)]);
   return r.rows[0]??null;
 }
-export async function writeSystemUsSaasReconciliationAudit(db,{request,admin,eventType,data={},nativeP13Context=null}={}){
+export async function writeSystemUsSaasReconciliationAudit(db,{request,admin,eventType,data={},nativeP13Context=null,nativeP14Context=null}={}){
   if(!db||typeof db.query!=="function"||admin?.actor!==US_SAAS_SYSTEM_ACTOR.actor||
      admin.id!=null||admin.email!=null||!EVENTS.has(eventType)||!id(request?.id)||
      !["salon","master"].includes(request?.owner_type)||request?.source_namespace!=="odoo_online"||
@@ -44,6 +45,12 @@ export async function writeSystemUsSaasReconciliationAudit(db,{request,admin,eve
       if(metadata.subscription_order_id!==payload.subscription_order_id||metadata.invoice_id!==payload.invoice_id||metadata.effective_from!==payload.effective_from||metadata.effective_until!==payload.effective_until)throw invalid();
       Object.assign(payload,metadata);
     }
+  }else if(eventType==="owner_opening.odoo_entitlement_restored"){
+    const r=assertUsP14RestoreAdmission(nativeP14Context),{event,address,proof}=nativeP14Context;
+    const x=r.checked.approval,d=proof.decision,p=d.paid;
+    if(event.kind!=='RESTORE'||address.request_id!==id(request.id)||!id(data.billing_id)||data.prior_audit_event_id!==x.priorAuditId||data.reason!=='ODOO_P14_APPROVED_RESTORE')throw invalid();
+    Object.assign(payload,renewalIdentity(request,{billing_id:data.billing_id,subscription_order_id:address.subscription_order_id,invoice_id:p.invoiceId,effective_from:new Date(p.periodStartMs).toISOString(),effective_until:new Date(p.periodEndMs).toISOString(),commercial_policy_version:d.policy.version}));
+    Object.assign(payload,{reason:data.reason,transaction_id:p.transactionId,payment_id:p.paymentId,bridge2_event_id:event.eventId,bridge2_revision:event.revision,agreement_approval_hash:d.agreement.approvalHash,agreement_version:d.agreement.version,source_hash:d.source.hash,decision_id:d.authorization.decisionId,claim_id:d.claim.claimId,prior_audit_event_id:x.priorAuditId,prior_receipt_id:x.priorReceiptId,prior_receipt_hash:x.priorReceiptHash,prior_event_id:x.priorEventId,p14_rule_hash:x.ruleHash,p14_basis_hash:x.basisHash,p14_billing_uid:x.billingUid,p14_accountant_uid:x.accountantUid,p14_billing_at:new Date(x.billingAtMs).toISOString(),p14_accountant_at:new Date(x.accountantAtMs).toISOString()});
   }else{
     if(typeof data.reason!=="string"||!/^ODOO_[A-Z0-9_]{1,75}$/.test(data.reason))throw invalid();
     payload.reason=data.reason;

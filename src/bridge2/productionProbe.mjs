@@ -1,3 +1,5 @@
+import {bindNativeP14IngressVerifier} from './nativeP14Authority.mjs';
+import {bindNativeP14Executor} from '../services/provision/usCommercialWriterRelease.js';
 import {bindNativeP13IngressVerifier} from "./nativeP13Authority.mjs";
 import {dispatchExactNativeRenewal} from "../../jobs/usSaasReconciliationTick.js";
 import {executeNativeRenewalFromQueue} from "../services/billing/usSaasReconciliation.js";
@@ -38,6 +40,8 @@ export function mountBridge2ProductionProbe(app,env=process.env,pool=null){
  const authority=pool?createBridge2NativeAuthority(pool):null;
  const initialIngress=new WeakMap();
  const p13Ingress=new WeakMap();
+ const p14Ingress=new WeakMap();
+ if(pool)bindNativeP14IngressVerifier((token,event,address,proof)=>{const c=p14Ingress.get(token);if(!c||c.event!==event||c.address!==address||c.proof!==proof)return false;p14Ingress.delete(token);return true;});
  if(pool)bindNativeP13IngressVerifier((token,event,address,proof)=>{const c=p13Ingress.get(token);if(!c||c.event!==event||c.address!==address||c.proof!==proof)return false;p13Ingress.delete(token);return true;});
  if(pool)bindNativeInitialIngressVerifier((token,event,address,proof)=>{const c=initialIngress.get(token);if(!c||c.event!==event||c.address!==address||c.proof!==proof)return false;initialIngress.delete(token);return true;});
  const executor=pool?bindBridge2ExistingExecutor({pool,readAuthorizedAdminCommand:authority.readAuthorizedAdminCommand,initialCallbacks:nativeInitialCanonicalCallbacks(),readTrusted:async a=>{
@@ -46,12 +50,14 @@ export function mountBridge2ProductionProbe(app,env=process.env,pool=null){
  }}):null;
  // The actual TEST readback verifier deliberately lacks native Admin and
  // financial authority. Binding does not imply mutation permission.
- if(executor){bindUsCommercialWriterAuthority({verifyNativeAdmission:authority.verifyNativeAdmission});bindNativeInitialExecutor();bindNativeP13Executor();}
+ if(executor){bindUsCommercialWriterAuthority({verifyNativeAdmission:authority.verifyNativeAdmission});bindNativeInitialExecutor();bindNativeP13Executor();bindNativeP14Executor();}
  const native=executor?bindBridge2NativeExchange({key,pool,readAccess:async (address,observation)=>(await executor.readNativeCommitted(address,observation)).access,
   issueInitialIngress:(event,address,proof)=>{const token=Object.freeze({});initialIngress.set(token,{event,address,proof});return token;},
   dispatchInitial:(event,address,proof,ingress)=>executor.executeNativeInitial(event,address,proof,ingress),
   issueP13Ingress:(event,address,proof)=>{const token=Object.freeze({});p13Ingress.set(token,{event,address,proof});return token;},
   dispatchTerminate:(event,address,proof,ingress)=>executor.executeNativeP13(event,address,proof,ingress),
+  issueP14Ingress:(event,address,proof)=>{const token=Object.freeze({});p14Ingress.set(token,{event,address,proof});return token;},
+  dispatchRestore:(event,address,proof,ingress)=>executor.executeNativeP14(event,address,proof,ingress),
   dispatchRenewal:(event,address,proof)=>dispatchExactNativeRenewal({db:pool,event,address,proof,executeRenewal:executeNativeRenewalFromQueue}),
   readCommittedResult:async(event,address,proof)=>{
     // Recovery is independent, read-only, exact and never calls executeExisting.
@@ -63,6 +69,7 @@ export function mountBridge2ProductionProbe(app,env=process.env,pool=null){
     if(audit.rows.length!==1)return null;
     const auditRow=audit.rows[0],ad=auditRow.data,claim=resolving??proof.decision?.claim,pd=resolving?{invoiceId:resolving.invoiceId,orderId:address.subscription_order_id,periodStartMs:resolving.periodStartMs,periodEndMs:resolving.periodEndMs}:proof.decision?.paid,source=resolving?{hash:resolving.sourceHash}:proof.decision?.source,agreement=resolving?{approvalHash:resolving.agreementApprovalHash,version:resolving.agreementVersion}:proof.decision?.agreement,authorization=resolving?{decisionId:resolving.decisionId}:proof.decision?.authorization;
     if(!ad||!claim||claim.state!=='ATTEMPTED'||!pd||!source||!agreement||!authorization||(ad.claim_id??ad.p13_claim_id)!==claim.claimId||(ad.decision_id??ad.p13_decision_id)!==authorization.decisionId||ad.source_hash!==source.hash||ad.agreement_approval_hash!==agreement.approvalHash||ad.agreement_version!==agreement.version||Number(ad.invoice_id)!==pd.invoiceId||Number(ad.subscription_order_id)!==pd.orderId||new Date(ad.effective_from).getTime()!==pd.periodStartMs||new Date(ad.effective_until).getTime()!==pd.periodEndMs)return null;
+    if(event.kind==='RESTORE'&&(ad.reason!=='ODOO_P14_APPROVED_RESTORE'||ad.p14_rule_hash!=='41e363985b229e2674af122bb2755ca05530bcc27c574b539d6b462f59eeb168'||!Number.isSafeInteger(ad.prior_receipt_id)||!Number.isSafeInteger(ad.prior_audit_event_id)||ad.decision_id!=='odoo-p14:'+ad.prior_receipt_id+':'+event.revision||ad.prior_event_id!==event.streamId+'/'+(event.revision-1)||!Number.isSafeInteger(ad.p14_billing_uid)||!Number.isSafeInteger(ad.p14_accountant_uid)||ad.p14_billing_uid<=2||ad.p14_accountant_uid<=2||ad.p14_billing_uid===ad.p14_accountant_uid))return null;
     const native=await executor.readNativeCommitted(address),access=native?.access;
     if(!access)return null;
     const q=await pool.query(`SELECT b.provider_subscription_order_id,b.provider_invoice_id,b.current_period_start,b.current_period_end,b.provider_revoked_at,u.enabled FROM public.billing_subscriptions b JOIN public.auth_users u ON u.id=$3 WHERE b.owner_type=$1 AND b.owner_id=$2 AND b.provider_namespace='odoo_online' AND b.provider_company_id=4 AND b.provider_website_id=5 AND b.provider_partner_id=$4 AND b.provider_source_request_id=$5 AND b.currency='USD' LIMIT 2`,[address.owner_type,address.cabinet_id,address.auth_user_id,address.partner_id,address.source_key]);

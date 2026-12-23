@@ -1,3 +1,6 @@
+import {prepareNativeP14Receipt} from './nativeP14Authority.mjs';
+import {withNativeP14WriterAdmission} from '../services/provision/usCommercialWriterRelease.js';
+import {restoreUsSaasProjection} from '../services/billing/usSaasEntitlementProjection.js';
 import {prepareNativeP13Receipt} from "./nativeP13Authority.mjs";
 import {withNativeP13WriterAdmission} from "../services/provision/usCommercialWriterRelease.js";
 import {revokeUsSaasProjection} from "../services/billing/usSaasEntitlementProjection.js";
@@ -63,6 +66,15 @@ export function bindBridge2ExistingExecutor({pool, readTrusted, readAuthorizedAd
        await db.query('COMMIT');return result;
      }catch(e){await db.query('ROLLBACK').catch(()=>{});throw e;}finally{db.release();}
    });
+  },
+  async executeNativeP14(event,address,proof,ingress){
+   const n=await readTrusted(address);if(n?.verified!==true||!scoped(n.request,address))return pending('CANONICAL_SOURCE_UNVERIFIED');
+   const receipt=await prepareNativeP14Receipt({pool,event,address,proof,request:n.request,ingress});
+   return withNativeP14WriterAdmission(receipt,async()=>{const db=await pool.connect();try{
+    await db.query('BEGIN');await db.query("SET LOCAL lock_timeout = '2000ms'");await db.query("SET LOCAL statement_timeout = '5000ms'");
+    const result=await restoreUsSaasProjection(db,n.request,{event,address,proof:receipt.proof});
+    await db.query('COMMIT');return result;
+   }catch(e){await db.query('ROLLBACK').catch(()=>{});throw e;}finally{db.release();}});
   },
   async execute(kind,address,adminContext){
    if(kind!=="INITIAL"&&kind!=="RENEW")return pending("NATIVE_COMMERCIAL_TRANSITION_NOT_RELEASED");

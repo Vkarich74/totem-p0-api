@@ -1,3 +1,5 @@
+import {verifyProtectedP14Decision,readExactNativeP14Root} from '../../bridge2/nativeP14Decision.mjs';
+import {assertUsP14RestoreAdmission} from '../provision/usCommercialWriterRelease.js';
 import {verifyProtectedP13Decision,readExactNativeP13Root} from "../../bridge2/nativeP13Decision.mjs";
 import {US_SAAS_SYSTEM_ACTOR,writeSystemUsSaasReconciliationAudit} from "./usSaasReconciliationAudit.js";
 import {assertUsCommercialWriterReleased,nativeInitialExecutorBound,assertUsP13RevocationAdmission} from "../provision/usCommercialWriterRelease.js";
@@ -100,6 +102,10 @@ export async function getUsSaasAccess(db,{ownerType,ownerId,policy=readUsSaasPro
     if(typeof p?.source_hash==='string'&&/^[a-f0-9]{64}$/.test(p.source_hash)&&number(row.provider_subscription_order_id)&&number(row.provider_invoice_id)&&Number.isFinite(start.getTime())&&Number.isFinite(end.getTime())){
       const audit=await db.query(`SELECT z.id FROM public.audit_events z WHERE ((z.event_type='owner_opening.activated' AND z.actor='system:us_odoo_commercial' AND z.data->>'bridge2_revision'='1' AND z.data->>'bridge2_event_id'=$2||'/1') OR (z.event_type='owner_opening.odoo_paid_entitlement_reconciled' AND z.actor='system:us_saas_reconciliation' AND z.data->>'bridge2_revision' ~ '^([2-9]|[1-9][0-9]+)$' AND z.data->>'bridge2_event_id'=$2||'/'||(z.data->>'bridge2_revision') AND EXISTS (SELECT 1 FROM public.audit_events i WHERE i.event_type='owner_opening.activated' AND i.actor='system:us_odoo_commercial' AND i.core_user_id IS NULL AND i.data->>'request_id'=$1 AND i.data->>'entity_id'=$1 AND i.data->>'bridge2_event_id'=$2||'/1' AND i.data->>'bridge2_revision'='1' AND i.data->>'agreement_approval_hash'=z.data->>'agreement_approval_hash' AND i.data->>'agreement_version'=z.data->>'agreement_version'))) AND z.core_user_id IS NULL AND z.data->>'request_id'=$1 AND z.data->>'entity_id'=$1 AND z.data->>'owner_type'='salon' AND data->>'source_hash'=$3 AND data->>'invoice_id'=$4 AND data->>'subscription_order_id'=$5 AND data->>'effective_from'=$6 AND data->>'effective_until'=$7 AND data->>'claim_id' ~ '^[a-f0-9]{32}$' AND data->>'agreement_approval_hash' ~ '^[a-f0-9]{64}$' AND nullif(data->>'agreement_version','') IS NOT NULL AND data->>'commercial_policy_version'='P03_V1_ODOO20' LIMIT 2`,[String(source.id),`bridge2/commercial/${source.id}/${row.provider_subscription_order_id}`,p.source_hash,String(row.provider_invoice_id),String(row.provider_subscription_order_id),start.toISOString(),end.toISOString()]);
       nativeAuditVerified=audit.rows.length===1;
+      if(audit.rows.length===0){
+        const restore=await db.query("SELECT z.id FROM public.audit_events z JOIN public.audit_events prior ON prior.id::text=z.data->>'prior_audit_event_id' WHERE z.event_type='owner_opening.odoo_entitlement_restored' AND z.actor='system:us_saas_reconciliation' AND z.core_user_id IS NULL AND z.data->>'request_id'=$1 AND z.data->>'entity_id'=$1 AND z.data->>'owner_type'='salon' AND z.data->>'bridge2_revision' ~ '^[1-9][0-9]*$' AND z.data->>'bridge2_event_id'=$2||'/'||(z.data->>'bridge2_revision') AND z.data->>'source_hash'=$3 AND z.data->>'invoice_id'=$4 AND z.data->>'subscription_order_id'=$5 AND z.data->>'effective_from'=$6 AND z.data->>'effective_until'=$7 AND z.data->>'billing_id'=$8 AND z.data->>'claim_id' ~ '^[a-f0-9]{32}$' AND z.data->>'p14_rule_hash'='41e363985b229e2674af122bb2755ca05530bcc27c574b539d6b462f59eeb168' AND z.data->>'p14_basis_hash' ~ '^[a-f0-9]{64}$' AND z.data->>'p14_billing_uid'<>z.data->>'p14_accountant_uid' AND z.data->>'commercial_policy_version'='P03_V1_ODOO20' AND prior.event_type='owner_opening.odoo_entitlement_revoked' AND prior.actor='system:us_saas_reconciliation' AND prior.core_user_id IS NULL AND prior.data->>'reason'='ODOO_P13_PAID_CUTOFF' AND prior.data->>'request_id'=$1 AND prior.data->>'entity_id'=$1 AND prior.data->>'billing_id'=$8 AND prior.data->>'bridge2_event_id'=z.data->>'prior_event_id' AND prior.data->>'source_hash'=$3 AND prior.data->>'subscription_order_id'=$5 AND prior.data->>'agreement_approval_hash'=z.data->>'agreement_approval_hash' AND prior.data->>'agreement_version'=z.data->>'agreement_version' LIMIT 2",[String(source.id), 'bridge2/commercial/'+source.id+'/'+row.provider_subscription_order_id,p.source_hash,String(row.provider_invoice_id),String(row.provider_subscription_order_id),start.toISOString(),end.toISOString(),String(row.id)]);
+        nativeAuditVerified=restore.rows.length===1;
+      }
     }
   }
   return assessUsSaasProjection(row,{
@@ -285,4 +291,34 @@ export async function revokeUsSaasProjection(db,lockedRequest,evidence={}){
   if(verifyProtectedP13Decision(proof,event,address,request,(await readUsSaasTransactionClock(db)).getTime()).valid!==true)
     throw fail("US_SAAS_P13_EVIDENCE_EXPIRED_BEFORE_COMMIT");
   return Object.freeze({status:"P13_TERMINATED_PENDING_COMMIT",auditEventId:usSaasAuditId(audit.id),billingId:prior.billingId});
+}
+
+// Distinct P14 transition INSIDE the same stock projection module and native
+// audit transaction. No insert, login toggle, plan or role changes. Generic
+// persistUsSaasPaidProjection RESTORE remains denied.
+export async function restoreUsSaasProjection(db,lockedRequest,evidence={}){
+  const {event,address,proof}=evidence;
+  assertUsCommercialWriterReleased('projection');
+  assertUsP14RestoreAdmission({event,address,proof});
+  if(event?.kind!=='RESTORE'||address?.owner_type!=='salon'||number(lockedRequest?.id)!==address.request_id||typeof db?.query!=='function')throw fail('P14_SOURCE_SCOPE_INVALID');
+  const requests=await db.query('SELECT * FROM public.owner_opening_requests WHERE id=$1 FOR UPDATE',[address.request_id]);
+  if(requests.rows.length!==1)throw fail('P14_SOURCE_CHANGED');
+  const request=requests.rows[0];
+  const rows=await db.query('SELECT * FROM public.billing_subscriptions WHERE owner_type=$1 AND owner_id=$2 LIMIT 2 FOR UPDATE',[address.owner_type,address.cabinet_id]);
+  if(rows.rows.length!==1)throw fail('P14_EXISTING_PROJECTION_REQUIRED');
+  let checked=verifyProtectedP14Decision(proof,event,address,request,(await readUsSaasTransactionClock(db)).getTime());
+  if(!checked.valid)throw fail(checked.reason);
+  const root=await readExactNativeP14Root(db,event,address,checked,{lock:true});
+  if(!root.valid||root.billingId!==number(rows.rows[0].id))throw fail(root.reason);
+  checked=verifyProtectedP14Decision(proof,event,address,request,(await readUsSaasTransactionClock(db)).getTime());
+  if(!checked.valid)throw fail(checked.reason);
+  assertUsP14RestoreAdmission({event,address,proof});
+  const x=checked.approval;
+  const updated=await db.query("UPDATE public.billing_subscriptions SET subscription_status='active',blocked_at=NULL,provider_revoked_at=NULL,current_period_start=$2::timestamptz,current_period_end=$3::timestamptz,provider_verified_at=$4::timestamptz,provider_invoice_id=$5,updated_at=NOW() WHERE id=$1 AND subscription_status='blocked' AND blocked_at IS NOT NULL AND provider_revoked_at IS NOT NULL AND provider_namespace='odoo_online' AND provider_company_id=4 AND provider_website_id=5 AND provider_policy_version='P03_V1_ODOO20' AND wallet_only=false AND currency='USD' AND provider_subscription_order_id=$6 AND provider_invoice_id=$7 AND current_period_end=$8::timestamptz AND current_period_end<=$2::timestamptz AND $2::timestamptz<=clock_timestamp() AND clock_timestamp()<$3::timestamptz RETURNING id",[root.billingId,new Date(checked.periodStartMs).toISOString(),new Date(checked.periodEndMs).toISOString(),new Date(checked.checkedAtMs).toISOString(),checked.invoiceId,address.subscription_order_id,x.priorInvoiceId,new Date(x.priorEndMs).toISOString()]);
+  if(updated.rows.length!==1||number(updated.rows[0].id)!==root.billingId)throw fail('P14_RESTORE_RACE');
+  const audit=await writeSystemUsSaasReconciliationAudit(db,{request,admin:US_SAAS_SYSTEM_ACTOR,eventType:'owner_opening.odoo_entitlement_restored',nativeP14Context:{event,address,proof},data:{reason:'ODOO_P14_APPROVED_RESTORE',billing_id:root.billingId,prior_audit_event_id:root.priorAuditId}});
+  if(!usSaasAuditId(audit?.id))throw fail('P14_AUDIT_REQUIRED');
+  assertUsP14RestoreAdmission({event,address,proof});
+  if(!verifyProtectedP14Decision(proof,event,address,request,(await readUsSaasTransactionClock(db)).getTime()).valid)throw fail('P14_EVIDENCE_EXPIRED_BEFORE_COMMIT');
+  return Object.freeze({status:'P14_RESTORED_PENDING_COMMIT',auditEventId:usSaasAuditId(audit.id),billingId:root.billingId});
 }
